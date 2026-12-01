@@ -427,6 +427,11 @@
       color: var(--ink-secondary);
       border: 1px solid var(--border);
     }
+    .badge.teal {
+      background: #E6F7F5;
+      color: #0F766E;
+      border: 1px solid #99E2D8;
+    }
 
     /* =================================================================== */
     /* MAIN CONTAINER & STAGE VIEWS                                        */
@@ -2302,17 +2307,45 @@
 
       <div id="streamPanelUrl" style="display:none; flex-direction:column; gap:10px;">
         <div style="font-size:13px; color:var(--ink-secondary); line-height:1.45;">
-          Stream any CORS-enabled <code>.fa</code>, <code>.nex</code>, <code>.phy</code>, or <code>.hnex</code> URL (GitHub <code>blob</code> URLs auto-rewrite to raw).
+          Fetch any public <code>https://</code> <code>.fa/.faa/.fna</code>, <code>.nex</code>, <code>.phy</code>, <code>.hnex</code>, <code>.json</code>, or <code>.gz</code> URL. Direct browser fetch runs first (100% private); GitHub <code>blob</code>/<code>raw</code>, Gist, GitLab, Zenodo, and Hugging Face links auto-rewrite to their official CORS-enabled raw endpoints.
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
-          <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='./examples/cd2_homolog.fa'">cd2_homolog.fa</button>
+          <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='./examples/tetrapod_gjd2_phase_transition.faa'">GJD2 phase switch</button>
           <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='./examples/lentivirus_vpx_vpu.fa'">lentivirus_vpx_vpu.fa</button>
-          <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='https://raw.githubusercontent.com/veg/squint/main/benchmarks/blaKPC_homolog.fa'">veg/squint blaKPC_homolog.fa</button>
+          <button class="walkthrough-chip-btn" onclick="document.getElementById('streamRemoteUrlInput').value='https://github.com/veg/squint/blob/main/docs/examples/cd2_homolog.fa'">GitHub /blob/ auto-rewrite</button>
         </div>
-        <input type="text" id="streamRemoteUrlInput" class="clean-input" placeholder="https://raw.githubusercontent.com/..." />
+        <input type="url" id="streamRemoteUrlInput" class="clean-input" placeholder="https://raw.githubusercontent.com/... or GitHub / GitLab / Zenodo / ENA URL" onkeydown="if(event.key==='Enter'){event.preventDefault();executeDatasourceStream();}" />
+        <label style="display:flex; align-items:flex-start; gap:8px; font-size:12px; color:var(--ink-secondary); cursor:pointer; line-height:1.4;">
+          <input type="checkbox" id="chkCorsRelayOptIn" style="margin-top:2px;" onchange="saveCorsRelayPrefs()" />
+          <span>Allow opt-in CORS relay fallback (<code>relay.slkp.info</code>) if direct fetch is blocked — public URLs only</span>
+        </label>
+        <details id="corsRelayAdvanced" style="font-size:12px; color:var(--ink-muted);">
+          <summary style="cursor:pointer; user-select:none; color:var(--ink-secondary);">Advanced: custom CORS relay endpoint (optional)</summary>
+          <div style="display:flex; flex-direction:column; gap:5px; margin-top:6px;">
+            <input type="url" id="streamCustomRelayInput" class="clean-input" style="font-family:var(--font-mono); font-size:11.5px;" placeholder="https://relay.slkp.info/?url={url}" oninput="saveCorsRelayPrefs()" />
+            <span style="font-size:11px; color:var(--ink-muted);">Accepts a <code>{url}</code> template (<code>https://relay.example/?url={url}</code>) or prefix (<code>https://relay.example/?url=</code>). Leave blank to use <code>relay.slkp.info</code>.</span>
+          </div>
+        </details>
       </div>
 
-      <div id="streamStatusBox" style="display:none; font-family:var(--font-mono); font-size:12px; padding:10px 12px; border-radius:6px; background:var(--bg-subtle); border:1px solid var(--border); color:var(--ink-secondary);"></div>
+      <div id="streamStatusBox" style="display:none; font-family:var(--font-mono); font-size:12px; padding:10px 12px; border-radius:6px; background:var(--bg-subtle); border:1px solid var(--border); color:var(--ink-secondary); word-break:break-word;"></div>
+
+      <div id="streamCorsDiag" style="display:none; flex-direction:column; gap:10px; padding:12px 14px; border-radius:8px; background:#FFF8F6; border:1px solid var(--red-border);">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+          <strong id="streamCorsDiagTitle" style="font-size:13.5px; color:var(--red);">CORS Blocked by remote host</strong>
+          <span style="font-family:var(--font-mono); font-size:11px; color:var(--ink-muted);">Direct browser fetch rejected</span>
+        </div>
+        <div id="streamCorsDiagBody" style="font-size:12.5px; color:var(--ink-secondary); line-height:1.45;"></div>
+        <div style="display:flex; gap:7px; flex-wrap:wrap; align-items:center;">
+          <button id="btnCorsRetryRelay" class="btn btn-primary btn-sm" onclick="retryStreamViaOptInRelay()">Retry via Opt-In CORS Relay</button>
+          <a id="linkCorsOpenDownload" class="btn btn-sm" href="#" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Open / Download File ↗</a>
+          <button id="btnCorsCopyCurl" class="btn btn-sm" onclick="copyStreamCurlCommand()">Copy curl | pbcopy</button>
+          <button class="btn btn-sm" onclick="jumpFromStreamToPaste()">Open Paste Modal</button>
+        </div>
+        <div style="font-family:var(--font-mono); font-size:11px; color:var(--ink-muted);">
+          Tip: after downloading with Open / Download File ↗, drag and drop the file anywhere onto this page.
+        </div>
+      </div>
 
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
         <span style="font-family:var(--font-mono); font-size:11px; color:var(--ink-muted);">Fetched sequences pass directly into local Stage 0 QA</span>
@@ -2495,15 +2528,81 @@
         discovery: 'Expected: K = 1 • ~244 GlobalFine catalytic core cols • 17 biophysical Horizon Bubbles across surface loops'
       },
       {
+        id: 'lentivirus_atlas',
+        file: './examples/primate_lentivirus_atlas.hnex',
+        mode: 'dna',
+        category: 'Whole-Genome Atlas (.hnex)',
+        badge: '22 whole genomes • HIV-1 / HIV-2 / SIV',
+        badgeClass: 'blue',
+        title: 'Pan-Primate Lentivirus Whole-Genome Atlas (.hnex Instant Load)',
+        desc: 'Complete 9.1–10.3 kb proviral genomes across HIV-1 M/N/O/P, SIVcpz/gor, HIV-2 A/B, SIVsmm/mac, and 8 African NHP SIV lineages aligned blind in --mode dna and served as a pre-indexed .hnex archive.',
+        discovery: 'Verified: K = 1 • 41,261 cols (8,122 GlobalFine) • 492 Horizon Bubbles • +93,358 nats • 0% vpu↔vpx collision'
+      },
+      {
+        id: 'fus_condensate',
+        file: './examples/fus_condensate_vertebrates.hnex',
+        mode: 'protein',
+        category: 'Disordered Condensates (.hnex)',
+        badge: '33 vertebrates • 450 Myr FUS',
+        badgeClass: 'teal',
+        title: 'FUS Biomolecular Condensate Across 33 Vertebrates (.hnex Instant Load)',
+        desc: '450 Myr pan-vertebrate orthologs of RNA-binding condensate protein FUS (P35637). Contrasts folded RRM/ZnF domains (GlobalFine, AlphaFold pLDDT 86–88) against phase-separating QGSY & RGG intrinsically disordered regions (Special(GPC) Horizon Bubbles).',
+        discovery: 'Verified: K = 1 • 2,676 cols • 0.992 AUROC vs AlphaFold pLDDT • +28,617 nats • 13 human Horizon Bubbles'
+      },
+      {
         id: 'lentivirus',
         file: './examples/lentivirus_vpx_vpu.fa',
         mode: 'dna',
-        category: 'Lineage-Specific Genes',
+        category: 'Paper Fig. 1 • Type II Gene Swap',
         badge: '6 genomes • HIV-1 vs HIV-2/SIV',
         badgeClass: 'blue',
-        title: 'Primate Lentivirus vif–vpu/vpx–env — Accessory Gene Segregation',
-        desc: '1.6–1.7 kb genomic slices comparing 4 HIV-1 Group M (carrying vpu) against HIV-2 & SIVmac (carrying non-homologous vpx). Shows DNA-mode CladeLocalFine & Horizon Bubble segmentation.',
-        discovery: 'Expected: K = 1 • Conserved vif/env flanks anchored + ~18 DNA Horizon Bubbles separating vpu vs vpx'
+        title: 'Primate Lentivirus vif–vpu/vpx–env — Clade-Scoped Accessory Gene Swap',
+        desc: '1.6–1.7 kb genomic slices comparing 4 HIV-1 Group M (carrying vpu) against HIV-2 & SIVmac (carrying non-homologous vpx). Demonstrates Type II CladeLocalFine segregation between anchored vif/env flanks.',
+        discovery: 'Verified: K = 1 • 857 GlobalFine + 1,734 CladeLocalFine cols • 18 DNA Horizon Bubbles • +4,117 nats'
+      },
+      {
+        id: 'fus_live',
+        file: './examples/fus_vertebrates_18.faa',
+        mode: 'protein',
+        category: 'Paper Fig. 2A • Type I + Type III',
+        badge: '18 vertebrates • FUS AA',
+        badgeClass: 'teal',
+        title: 'Vertebrate FUS — Folded RRM/ZnF Cores & Liquid RGG/QGSY Bubbles',
+        desc: '18 jawed vertebrates from great white shark and coelacanth to frogs, reptiles, birds, and human (P35637). Live WASM separates folded Type I cores from phase-separating Type III QGSY & RGG condensate bubbles.',
+        discovery: 'Verified: K = 1 • 537 GlobalFine + 245 CladeLocalFine cols • 77 Horizon Bubbles (55 Special(GPC), 22 Polar(STNQ)) • +13,846 nats'
+      },
+      {
+        id: 'gjd2_phase',
+        file: './examples/tetrapod_gjd2_phase_transition.faa',
+        mode: 'protein',
+        category: 'Paper Fig. 5D • Type IV Phase Transition',
+        badge: '18 tetrapods • GJD2 Cx36',
+        badgeClass: 'orange',
+        title: 'Tetrapod GJD2 (Connexin-36) — Therian QDSM → 19-aa Gly Loop Transition',
+        desc: '18 tetrapods (2 amphibians, 4 reptiles, 4 birds, 2 marsupials, 6 placentals). Captures the root-level Type IV biophysical phase transition replacing the 4-aa sauropsid QDSM motif with a 19-aa therian Gly-rich loop.',
+        discovery: 'Verified: K = 1 • 291 GlobalFine + 44 CladeLocalFine cols • 2 Horizon Bubbles (4 vs 19 aa Special(GPC), −24.4 nats) • +15,242 nats'
+      },
+      {
+        id: 'tgfb2_prodomain',
+        file: './examples/tetrapod_tgfb2_prodomain.faa',
+        mode: 'protein',
+        category: 'Paper Fig. 3A • Type II Clade Innovation',
+        badge: '18 tetrapods • TGFB2 AA',
+        badgeClass: 'blue',
+        title: 'Tetrapod TGFB2 — Placental Adaptive Pro-Domain Innovation',
+        desc: '18 tetrapods spanning amphibians, reptiles, birds, platypus monotreme, marsupials, and 8 placental mammals. Isolates the placental-specific pro-domain exon as a CladeLocalFine Type II block without forcing non-homologous monotreme gaps.',
+        discovery: 'Verified: K = 1 • 412 GlobalFine + 48 CladeLocalFine cols (25-aa placental block) • 7 Polar Horizon Bubbles • +19,316 nats'
+      },
+      {
+        id: 'betacov_n',
+        file: './examples/betacov_N_condensate.faa',
+        mode: 'protein',
+        category: 'Paper Fig. 4 • Type III Viral Condensate',
+        badge: '18 BetaCoVs • 5 Subgenera',
+        badgeClass: 'purple',
+        title: 'Pan-Betacoronavirus Nucleocapsid N — SR-Rich Condensate Linker',
+        desc: '18 betacoronaviruses spanning all 5 subgenera (Sarbeco, Hibeco, Merbeco, Embeco, Nobeco — including SARS-CoV-2, SARS-CoV, MERS-CoV, OC43, HKU1, HKU9). Anchors NTD/CTD cores while isolating the conserved Polar(STNQ) SR-rich linker.',
+        discovery: 'Verified: K = 1 • 301 GlobalFine + 608 CladeLocalFine cols • 40 Horizon Bubbles (26 Polar(STNQ)) • +11,967 nats'
       },
       {
         id: 'lysin',
@@ -2878,6 +2977,10 @@
         const resp = await fetch(c.file);
         if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${c.file}`);
         currentRawText = await resp.text();
+        if (currentRawText.includes('BEGIN HOMOLOGY;')) {
+          await loadHnexDirectly(currentRawText, currentDatasetLabel);
+          return;
+        }
         flushAnalysisResults(0);
         switchView('stage0');
         await runStage0Now(Boolean(fullAuto));
@@ -2964,18 +3067,16 @@
       }
     }
 
-    async function processUploadedFileObject(file) {
-      if (!file) return;
-      const text = await file.text();
-      if (file.name.toLowerCase().endsWith('.json') || /^\s*\{/.test(text)) {
+    async function ingestDecodedDatasetText(text, label) {
+      const cleanLabel = String(label || 'dataset.fa').trim() || 'dataset.fa';
+      if (cleanLabel.toLowerCase().endsWith('.json') || /^\s*\{/.test(text)) {
         try {
           const parsed = JSON.parse(text);
           const ledger = parsed.ledger || (parsed.components && parsed.num_homology_components !== undefined ? parsed : null);
           if (ledger && Array.isArray(ledger.components)) {
             abortRunningWorkerIfBusy();
-            currentDatasetLabel = file.name;
-            setCustomDropdownLabel(file.name);
-            // Reconstruct unaligned FASTA so Stage 0 and worker archive cache stay live!
+            currentDatasetLabel = cleanLabel;
+            setCustomDropdownLabel(cleanLabel);
             const recFasta = ledger.components
               .flatMap(c => (c.unaligned_seqs || []).map(([id, seq]) => `>${id}\n${seq}\n`))
               .join('');
@@ -2998,8 +3099,38 @@
           }
         } catch (_e) {}
       }
-      checkAndLaunchPayload(text, file.name, defaultLaunchFullAuto, 'auto');
+      if (text.includes('BEGIN HOMOLOGY;') || cleanLabel.toLowerCase().endsWith('.hnex')) {
+        abortRunningWorkerIfBusy();
+        currentDatasetLabel = cleanLabel;
+        setCustomDropdownLabel(cleanLabel);
+        await loadHnexDirectly(text, cleanLabel);
+        return;
+      }
+      checkAndLaunchPayload(text, cleanLabel, defaultLaunchFullAuto, 'auto');
     }
+
+    async function processUploadedFileObject(file) {
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      const text = await decodePayloadBuffer(buf, file.name, file.type || '');
+      await ingestDecodedDatasetText(text, file.name);
+    }
+
+    // Window-wide drag-and-drop so downloaded files can be dropped anywhere onto the app
+    window.addEventListener('dragover', (ev) => {
+      if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files')) {
+        ev.preventDefault();
+      }
+    });
+    window.addEventListener('drop', (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest('#landingDropzone')) return;
+      const f = ev.dataTransfer?.files?.[0];
+      if (f) {
+        ev.preventDefault();
+        closeModal('streamModal');
+        processUploadedFileObject(f);
+      }
+    });
 
     window.handleFileUpload = function(ev) {
       const f = ev.target.files?.[0];
@@ -3015,11 +3146,246 @@
       if (f) processUploadedFileObject(f);
     };
 
+    // =========================================================================
+    // 3-TIER CORS-RESILIENT REMOTE HTTPS FETCH PIPELINE
+    // =========================================================================
+    const DEFAULT_CORS_RELAY_URL = 'https://relay.slkp.info/?url={url}';
+    const LS_CORS_OPTIN_KEY = 'squint_cors_relay_optin';
+    const LS_CORS_CUSTOM_KEY = 'squint_cors_relay_custom';
+    let lastCorsBlockedUrl = '';
+
+    function loadCorsRelayPrefs() {
+      try {
+        const optIn = localStorage.getItem(LS_CORS_OPTIN_KEY) === 'true';
+        const custom = localStorage.getItem(LS_CORS_CUSTOM_KEY) || '';
+        const chk = document.getElementById('chkCorsRelayOptIn');
+        const inp = document.getElementById('streamCustomRelayInput');
+        if (chk) chk.checked = optIn;
+        if (inp) inp.value = custom;
+      } catch (_e) {}
+    }
+
+    window.saveCorsRelayPrefs = function() {
+      try {
+        const chk = document.getElementById('chkCorsRelayOptIn');
+        const inp = document.getElementById('streamCustomRelayInput');
+        localStorage.setItem(LS_CORS_OPTIN_KEY, chk?.checked ? 'true' : 'false');
+        localStorage.setItem(LS_CORS_CUSTOM_KEY, (inp?.value || '').trim());
+      } catch (_e) {}
+    };
+
+    function isCorsRelayOptedIn() {
+      const chk = document.getElementById('chkCorsRelayOptIn');
+      if (chk) return Boolean(chk.checked);
+      try { return localStorage.getItem(LS_CORS_OPTIN_KEY) === 'true'; } catch (_e) { return false; }
+    }
+
+    function getActiveCorsRelayTemplate() {
+      const inp = document.getElementById('streamCustomRelayInput');
+      const custom = (inp ? inp.value : (() => { try { return localStorage.getItem(LS_CORS_CUSTOM_KEY) || ''; } catch (_e) { return ''; } })()).trim();
+      return custom || DEFAULT_CORS_RELAY_URL;
+    }
+
+    function buildCorsRelayUrl(targetUrl) {
+      const tpl = getActiveCorsRelayTemplate();
+      if (tpl.includes('{url}')) {
+        return tpl.replace('{url}', encodeURIComponent(targetUrl));
+      }
+      return tpl + encodeURIComponent(targetUrl);
+    }
+
+    function isLikelyCorsOrNetworkError(err) {
+      if (!err) return false;
+      if (err.isHttpError) return false;
+      const name = String(err.name || '');
+      const msg = String(err.message || '');
+      return name === 'TypeError' || /failed to fetch|networkerror|load failed|cors|network request failed/i.test(msg);
+    }
+
+    async function canonicalizeRemoteUrl(rawUrl) {
+      const trimmed = String(rawUrl || '').trim();
+      if (!trimmed) throw new Error('Enter a remote URL.');
+
+      // Allow same-origin relative paths (e.g. ./examples/...) directly
+      if (trimmed.startsWith('./') || trimmed.startsWith('/') || trimmed.startsWith('../')) {
+        return { fetchUrl: trimmed, originalUrl: trimmed, rewritten: false, isRelative: true, host: window.location.host };
+      }
+
+      let parsed;
+      try {
+        parsed = new URL(trimmed);
+      } catch (_e) {
+        throw new Error('Invalid URL. Please enter a full https:// URL.');
+      }
+
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error(`Unsupported URL protocol (${parsed.protocol}). Only https:// URLs are supported.`);
+      }
+      if (parsed.protocol === 'http:' && window.location.protocol === 'https:') {
+        throw new Error('Blocked by browser Mixed Content policy: use an https:// URL from an HTTPS page.');
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      const path = parsed.pathname;
+
+      // 1. GitHub /blob/ or /raw/ -> raw.githubusercontent.com
+      const ghMatch = trimmed.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/(?:blob|raw)\/(.+?)(?:\?.*)?$/i);
+      if (ghMatch) {
+        const target = `https://raw.githubusercontent.com/${ghMatch[1]}/${ghMatch[2]}/${ghMatch[3]}`;
+        return { fetchUrl: target, originalUrl: trimmed, rewritten: true, isRelative: false, host: 'raw.githubusercontent.com' };
+      }
+
+      // 2. GitHub Gist /raw[/path] -> gist.githubusercontent.com
+      const gistRawMatch = trimmed.match(/^https?:\/\/gist\.github\.com\/([^/]+)\/([a-f0-9]+)\/raw(\/.*)?$/i);
+      if (gistRawMatch) {
+        const target = `https://gist.githubusercontent.com/${gistRawMatch[1]}/${gistRawMatch[2]}/raw${gistRawMatch[3] || ''}`;
+        return { fetchUrl: target, originalUrl: trimmed, rewritten: true, isRelative: false, host: 'gist.githubusercontent.com' };
+      }
+
+      // 3. GitHub Gist HTML page -> api.github.com/gists/<id> -> first file raw_url
+      const gistPageMatch = trimmed.match(/^https?:\/\/gist\.github\.com\/(?:[^/]+\/)?([a-f0-9]+)\/?$/i);
+      if (gistPageMatch) {
+        const apiResp = await fetch(`https://api.github.com/gists/${gistPageMatch[1]}`, { mode: 'cors', credentials: 'omit' });
+        if (!apiResp.ok) {
+          const e = new Error(`GitHub Gist API HTTP ${apiResp.status}`);
+          e.isHttpError = true;
+          throw e;
+        }
+        const gistJson = await apiResp.json();
+        const files = Object.values(gistJson?.files || {});
+        if (!files.length || !files[0].raw_url) throw new Error('Gist contains no downloadable raw files.');
+        return { fetchUrl: files[0].raw_url, originalUrl: trimmed, rewritten: true, isRelative: false, host: 'gist.githubusercontent.com', inferredLabel: files[0].filename };
+      }
+
+      // 4. GitLab /-/blob/ or /-/raw/ -> GitLab v4 raw file API
+      const glMatch = trimmed.match(/^https?:\/\/gitlab\.com\/(.+?)\/-\/(?:blob|raw)\/([^/]+)\/(.+?)(?:\?.*)?$/i);
+      if (glMatch) {
+        const projEnc = encodeURIComponent(glMatch[1]);
+        const refEnc = encodeURIComponent(glMatch[2]);
+        const fileEnc = encodeURIComponent(glMatch[3]);
+        const target = `https://gitlab.com/api/v4/projects/${projEnc}/repository/files/${fileEnc}/raw?ref=${refEnc}`;
+        return { fetchUrl: target, originalUrl: trimmed, rewritten: true, isRelative: false, host: 'gitlab.com', inferredLabel: glMatch[3].split('/').pop() };
+      }
+
+      // 5. Zenodo /record(s)/<id>/files/<name>[?download=1] -> /api/records/<id>/files/<name>/content
+      const zenMatch = trimmed.match(/^https?:\/\/zenodo\.org\/records?\/(\d+)\/files\/([^?/#]+)(?:\?.*)?$/i);
+      if (zenMatch) {
+        const target = `https://zenodo.org/api/records/${zenMatch[1]}/files/${zenMatch[2]}/content`;
+        return { fetchUrl: target, originalUrl: trimmed, rewritten: true, isRelative: false, host: 'zenodo.org', inferredLabel: decodeURIComponent(zenMatch[2]) };
+      }
+
+      // 6. Hugging Face /(datasets/|spaces/)?<owner>/<repo>/blob/<ref>/<path> -> /resolve/
+      const hfMatch = trimmed.match(/^https?:\/\/huggingface\.co\/((?:datasets\/|spaces\/)?[^/]+\/[^/]+)\/blob\/(.+)$/i);
+      if (hfMatch) {
+        const target = `https://huggingface.co/${hfMatch[1]}/resolve/${hfMatch[2]}`;
+        return { fetchUrl: target, originalUrl: trimmed, rewritten: true, isRelative: false, host: 'huggingface.co' };
+      }
+
+      return { fetchUrl: trimmed, originalUrl: trimmed, rewritten: false, isRelative: false, host: parsed.host };
+    }
+    window.canonicalizeRemoteUrl = canonicalizeRemoteUrl;
+
+    async function decodePayloadBuffer(arrayBuf, label, contentType) {
+      const bytes = new Uint8Array(arrayBuf);
+      const isGzipMagic = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+      const isGzipHint = isGzipMagic || /\.gz$/i.test(label || '') || /gzip/i.test(contentType || '');
+      if (isGzipMagic && typeof DecompressionStream !== 'undefined') {
+        const ds = new DecompressionStream('gzip');
+        const decompressed = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer();
+        return new TextDecoder('utf-8').decode(decompressed);
+      }
+      if (isGzipMagic && typeof DecompressionStream === 'undefined') {
+        throw new Error('This browser does not support built-in gzip decompression (DecompressionStream). Please decompress locally and upload.');
+      }
+      if (isGzipHint && !isGzipMagic) {
+        return new TextDecoder('utf-8').decode(bytes);
+      }
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+
+    function hideStreamCorsDiag() {
+      const card = document.getElementById('streamCorsDiag');
+      if (card) card.style.display = 'none';
+    }
+
+    function showStreamCorsDiag(targetUrl, originLabel, extraNote) {
+      lastCorsBlockedUrl = targetUrl;
+      const card = document.getElementById('streamCorsDiag');
+      const title = document.getElementById('streamCorsDiagTitle');
+      const body = document.getElementById('streamCorsDiagBody');
+      const openLink = document.getElementById('linkCorsOpenDownload');
+      const copyBtn = document.getElementById('btnCorsCopyCurl');
+      if (!card) return;
+      let originDisp = originLabel || 'remote host';
+      try { originDisp = new URL(targetUrl).origin; } catch (_e) {}
+      if (title) title.textContent = `CORS Blocked by ${originDisp}`;
+      if (body) {
+        const relayHost = (() => { try { return new URL(buildCorsRelayUrl(targetUrl)).hostname; } catch (_e) { return 'relay.slkp.info'; } })();
+        body.innerHTML =
+          `The remote HTTPS server (<code>${escapeHtml(originDisp)}</code>) did not send <code>Access-Control-Allow-Origin</code> headers, so your browser blocked direct cross-origin reading from this static client-side app.` +
+          (extraNote ? `<br/><span style="color:var(--red); font-weight:600;">${escapeHtml(extraNote)}</span>` : '') +
+          `<br/>You can retry through the opt-in first-party relay (<code>${escapeHtml(relayHost)}</code>, public URLs only), download the file directly and drag it onto this page, or paste it.`;
+      }
+      if (openLink) openLink.href = targetUrl;
+      if (copyBtn) copyBtn.textContent = 'Copy curl | pbcopy';
+      card.style.display = 'flex';
+    }
+
+    function shellEscapeSingleQuote(s) {
+      return String(s).replace(/'/g, "'\\''");
+    }
+
+    window.copyStreamCurlCommand = async function() {
+      if (!lastCorsBlockedUrl) return;
+      const cmd = `curl -fsSL '${shellEscapeSingleQuote(lastCorsBlockedUrl)}' | pbcopy`;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        const b = document.getElementById('btnCorsCopyCurl');
+        if (b) {
+          b.textContent = '✓ Copied curl | pbcopy';
+          setTimeout(() => { b.textContent = 'Copy curl | pbcopy'; }, 2000);
+        }
+      } catch (_e) {
+        window.prompt('Copy this curl command:', cmd);
+      }
+    };
+
+    window.jumpFromStreamToPaste = function() {
+      closeModal('streamModal');
+      openPasteModal();
+      setTimeout(() => document.getElementById('pasteSeqTextarea')?.focus(), 50);
+    };
+
+    window.retryStreamViaOptInRelay = async function() {
+      const chk = document.getElementById('chkCorsRelayOptIn');
+      if (chk) chk.checked = true;
+      saveCorsRelayPrefs();
+      if (lastCorsBlockedUrl) {
+        const inp = document.getElementById('streamRemoteUrlInput');
+        if (inp && !inp.value.trim()) inp.value = lastCorsBlockedUrl;
+      }
+      await executeDatasourceStream(true);
+    };
+
+    async function fetchUrlBytesStrict(url) {
+      const resp = await fetch(url, { mode: 'cors', credentials: 'omit' });
+      if (!resp.ok) {
+        const err = new Error(`HTTP ${resp.status} ${resp.statusText || ''}`.trim());
+        err.isHttpError = true;
+        err.httpStatus = resp.status;
+        throw err;
+      }
+      const buf = await resp.arrayBuffer();
+      return { buf, contentType: resp.headers.get('content-type') || '' };
+    }
+
     window.openModal = (id) => document.getElementById(id)?.classList.add('open');
     window.closeModal = (id) => document.getElementById(id)?.classList.remove('open');
     window.openPasteModal = () => openModal('pasteModal');
     window.openStreamModal = () => {
+      loadCorsRelayPrefs();
       document.getElementById('streamStatusBox').style.display = 'none';
+      hideStreamCorsDiag();
       openModal('streamModal');
     };
     window.applyPastedInput = () => {
@@ -3098,9 +3464,10 @@
       return { fasta: outFasta, count };
     }
 
-    window.executeDatasourceStream = async function() {
+    window.executeDatasourceStream = async function(forceRelay = false) {
       const btn = document.getElementById('btnExecuteStream');
       if (btn) btn.disabled = true;
+      hideStreamCorsDiag();
       try {
         if (currentStreamTab === 'orthologs') {
           const gene = (document.getElementById('streamGeneInput')?.value || '').trim();
@@ -3178,17 +3545,67 @@
           return;
         }
         if (currentStreamTab === 'url') {
-          let url = (document.getElementById('streamRemoteUrlInput')?.value || '').trim();
-          if (!url) { setStreamStatus('Enter a remote URL.', true); return; }
-          const ghMatch = url.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/i);
-          if (ghMatch) url = `https://raw.githubusercontent.com/${ghMatch[1]}/${ghMatch[2]}/${ghMatch[3]}`;
-          setStreamStatus(`Fetching ${url}...`, false);
-          const uResp = await fetch(url);
-          if (!uResp.ok) throw new Error(`HTTP ${uResp.status}`);
-          const txt = await uResp.text();
-          const lbl = url.split('?')[0].split('/').pop() || 'remote_cohort.fa';
+          const rawUrl = (document.getElementById('streamRemoteUrlInput')?.value || '').trim();
+          if (!rawUrl) { setStreamStatus('Enter a remote URL.', true); return; }
+          const canon = await canonicalizeRemoteUrl(rawUrl);
+          const lblRaw = canon.inferredLabel || canon.fetchUrl.split('?')[0].split('/').pop() || 'remote_cohort.fa';
+          const lbl = lblRaw.replace(/\.gz$/i, '') || 'remote_cohort.fa';
+
+          // Tier 1: Always attempt direct CORS-enabled fetch first (100% private, zero intermediary)
+          let fetched = null;
+          let viaRelay = false;
+          if (!forceRelay) {
+            setStreamStatus(
+              canon.rewritten
+                ? `Tier 1 direct fetch (canonicalized -> ${canon.fetchUrl})...`
+                : `Tier 1 direct fetch: ${canon.fetchUrl}...`,
+              false
+            );
+            try {
+              fetched = await fetchUrlBytesStrict(canon.fetchUrl);
+            } catch (directErr) {
+              if (!isLikelyCorsOrNetworkError(directErr) || canon.isRelative) {
+                throw directErr;
+              }
+              // Tier 2: Only use first-party opt-in relay if user explicitly opted in AND target is https://
+              if (isCorsRelayOptedIn() && /^https:\/\//i.test(canon.fetchUrl)) {
+                viaRelay = true;
+                const relayUrl = buildCorsRelayUrl(canon.fetchUrl);
+                setStreamStatus(`Direct fetch blocked by CORS; retrying via opt-in relay (${new URL(relayUrl).hostname})...`, false);
+                try {
+                  fetched = await fetchUrlBytesStrict(relayUrl);
+                } catch (relayErr) {
+                  setStreamStatus(`Opt-in relay also failed (${relayErr?.message || relayErr}).`, true);
+                  showStreamCorsDiag(canon.fetchUrl, canon.host, `Opt-in relay returned: ${relayErr?.message || relayErr}`);
+                  return;
+                }
+              } else {
+                setStreamStatus(`Direct fetch blocked by browser CORS policy on ${canon.host}.`, true);
+                showStreamCorsDiag(canon.fetchUrl, canon.host, '');
+                return;
+              }
+            }
+          } else {
+            // Explicit one-click "Retry via Opt-In CORS Relay"
+            if (!/^https:\/\//i.test(canon.fetchUrl)) {
+              throw new Error('The opt-in CORS relay only accepts public https:// URLs.');
+            }
+            viaRelay = true;
+            const relayUrl = buildCorsRelayUrl(canon.fetchUrl);
+            setStreamStatus(`Fetching via opt-in CORS relay (${new URL(relayUrl).hostname})...`, false);
+            try {
+              fetched = await fetchUrlBytesStrict(relayUrl);
+            } catch (relayErr) {
+              setStreamStatus(`Opt-in relay failed (${relayErr?.message || relayErr}).`, true);
+              showStreamCorsDiag(canon.fetchUrl, canon.host, `Opt-in relay returned: ${relayErr?.message || relayErr}`);
+              return;
+            }
+          }
+
+          const txt = await decodePayloadBuffer(fetched.buf, lblRaw, fetched.contentType);
+          if (!txt || !txt.trim()) throw new Error('Remote URL returned an empty file.');
           closeModal('streamModal');
-          checkAndLaunchPayload(txt, lbl, defaultLaunchFullAuto, 'auto');
+          await ingestDecodedDatasetText(txt, viaRelay ? `${lbl} (via relay)` : lbl);
         }
       } catch (err) {
         setStreamStatus('Stream Error: ' + (err?.message || err), true);
