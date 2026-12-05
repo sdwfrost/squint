@@ -81,6 +81,17 @@ self.onmessage = async (ev) => {
       return;
     }
 
+    if (type === 'reconstruct_ancestors') {
+      const t0 = performance.now();
+      const jsonStr = engine.reconstruct_ancestors_cached(
+        Number(msg.compId ?? -1),
+        msg.optimizeBranchLengths !== false
+      );
+      const wallMs = performance.now() - t0;
+      self.postMessage({ id, type: 'ancestors_result', jsonStr, wallMs });
+      return;
+    }
+
     throw new Error(`Unknown worker command: ${type}`);
   } catch (err) {
     const errMsg = (err && err.message) ? err.message : String(err);

@@ -262,28 +262,27 @@ pub fn matrix_exp_stochastic(q: &[f64], dim: usize, t: f64) -> Vec<f64> {
 
 /// Build Partition-of-Unity Biophysical Niche + Genetic-Code Mutational Accessibility +
 /// Structural Turnover 20x20 transition matrix P_AA(b | a; t_aa, pi_target), normalized so
-/// average substitution rate wrt pi_target is 1.0 before applying t_aa.
-pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
+/// Precomputed 8 biophysical amino-acid niche generators:
+/// `(niche_weights, niche_pis, niche_q_mats, total_flux)`.
+/// Each generator `Q_m` satisfies detailed balance wrt `niche_pis[m]` and has flux `NICHE_RATES[m]`.
+pub fn build_mechanistic_aa_niche_generators(
+    pi_target: &[f64],
+) -> ([f64; 8], [[f64; 20]; 8], [[f64; 400]; 8], f64) {
     assert_eq!(pi_target.len(), 20);
-    if t_aa <= 0.0 {
-        let mut eye = [0.0f64; 400];
-        for i in 0..20 {
-            eye[i * 20 + i] = 1.0;
-        }
-        return eye;
-    }
-
     let phys = aa_physics();
     const NICHE_RATES: [f64; 8] = [0.65, 0.55, 0.75, 1.15, 0.95, 0.95, 0.30, 2.20];
     const GAMMA_TURNOVER: f64 = 0.30;
 
+    let mut w_ms = [0.0f64; 8];
+    let mut pi_ms = [[0.0f64; 20]; 8];
     let mut q_mats = [[0.0f64; 400]; 8];
     let mut init_flux = 0.0f64;
 
     for m in 0..8 {
         let w_m: f64 = (0..20).map(|a| pi_target[a] * phys.psi[m][a]).sum();
+        w_ms[m] = w_m;
         let inv_w = 1.0 / w_m.max(1e-15);
-        let mut pi_m = [0.0f64; 20];
+        let pi_m = &mut pi_ms[m];
         for a in 0..20 {
             pi_m[a] = pi_target[a] * phys.psi[m][a] * inv_w;
         }
@@ -320,6 +319,30 @@ pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
 
     let pi_sq: f64 = pi_target.iter().map(|x| x * x).sum();
     let tot_flux = init_flux + GAMMA_TURNOVER * (1.0 - pi_sq);
+    (w_ms, pi_ms, q_mats, tot_flux)
+}
+
+/// Expose per-amino-acid niche membership weights `psi[m][a]` for reversible ASR.
+pub fn aa_niche_memberships() -> [[f64; 20]; 8] {
+    aa_physics().psi
+}
+
+/// Build continuous-time mechanistic biophysical 20x20 Amino Acid substitution matrix P(b | a; t_aa, pi_target)
+/// combining 8 site-niche rate generators with finite niche-turnover relaxation (no empirical LG08/BLOSUM).
+/// average substitution rate wrt pi_target is 1.0 before applying t_aa.
+pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
+    assert_eq!(pi_target.len(), 20);
+    if t_aa <= 0.0 {
+        let mut eye = [0.0f64; 400];
+        for i in 0..20 {
+            eye[i * 20 + i] = 1.0;
+        }
+        return eye;
+    }
+
+    let phys = aa_physics();
+    const GAMMA_TURNOVER: f64 = 0.30;
+    let (_w_ms, _pi_ms, q_mats, tot_flux) = build_mechanistic_aa_niche_generators(pi_target);
     let tau = t_aa / tot_flux.max(1e-12);
     let surv = (-GAMMA_TURNOVER * tau).exp();
 
@@ -351,18 +374,9 @@ pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
     p_out
 }
 
-/// Build dyadic 4-rate-octave purine/pyrimidine ring-conservation 4x4 nucleotide transition
-/// matrix P_NT(b | a; t_nt, pi_target) with transition/transversion ratio 2.0.
-pub fn build_purine_pyrimidine_nt_matrix(t_nt: f64, pi_target: &[f64]) -> [f64; 16] {
+/// Build unit-rate reversible 4x4 nucleotide generator Q_NT with transition/transversion ratio 2.0.
+pub fn build_purine_pyrimidine_nt_generator(pi_target: &[f64]) -> [f64; 16] {
     assert_eq!(pi_target.len(), 4);
-    if t_nt <= 0.0 {
-        let mut eye = [0.0f64; 16];
-        for i in 0..4 {
-            eye[i * 4 + i] = 1.0;
-        }
-        return eye;
-    }
-    const DYADIC4_RATES: [f64; 4] = [4.0 / 15.0, 8.0 / 15.0, 16.0 / 15.0, 32.0 / 15.0];
     let kappa = 2.0;
     let mut q = [0.0f64; 16];
     let mut mean_rate = 0.0;
@@ -385,6 +399,22 @@ pub fn build_purine_pyrimidine_nt_matrix(t_nt: f64, pi_target: &[f64]) -> [f64; 
             *val *= inv;
         }
     }
+    q
+}
+
+/// Build dyadic 4-rate-octave purine/pyrimidine ring-conservation 4x4 nucleotide transition
+/// matrix P_NT(b | a; t_nt, pi_target) with transition/transversion ratio 2.0.
+pub fn build_purine_pyrimidine_nt_matrix(t_nt: f64, pi_target: &[f64]) -> [f64; 16] {
+    assert_eq!(pi_target.len(), 4);
+    if t_nt <= 0.0 {
+        let mut eye = [0.0f64; 16];
+        for i in 0..4 {
+            eye[i * 4 + i] = 1.0;
+        }
+        return eye;
+    }
+    const DYADIC4_RATES: [f64; 4] = [4.0 / 15.0, 8.0 / 15.0, 16.0 / 15.0, 32.0 / 15.0];
+    let q = build_purine_pyrimidine_nt_generator(pi_target);
     let mut p_avg = [0.0f64; 16];
     for &r in &DYADIC4_RATES {
         let p_cat = matrix_exp_stochastic(&q, 4, t_nt * r);

@@ -1950,6 +1950,57 @@
         </div>
       </section>
 
+      <!-- STAGE 3 SCALE-AWARE ANCESTRAL RECONSTRUCTION -->
+      <section class="card" id="ancestorsSection">
+        <div class="hero-topline">
+          <div class="hero-verdict-wrap">
+            <span class="badge blue">Scale-Aware ASR (squint ancestors)</span>
+            <span class="hero-verdict-title">Ancestral Sequences, Site Posteriors &amp; Horizon Bubble Profiles</span>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" id="btnRunAncestors" onclick="runWasmAncestors()">&#9654; Reconstruct Ancestors (WASM)</button>
+          </div>
+        </div>
+        <div style="padding:16px 22px; display:flex; flex-direction:column; gap:12px;">
+          <div style="font-size:12.5px; color:var(--ink-secondary); line-height:1.45;">
+            Marginal Inside&ndash;Outside ancestral state reconstruction across the SQUINT guide tree. Clade-local modules remain strictly scoped to their clade (<code>-</code> outside descendants), codon sites optimize branch lengths &amp; &omega;, and unaligned <em>Horizon Bubbles</em> are summarized by non-positional biophysical compositions and charges across internal splits.
+          </div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:10px; align-items:end;">
+            <div style="display:flex; flex-direction:column; gap:4px;">
+              <label style="font-size:12px; font-weight:600; color:var(--ink-secondary);">Component</label>
+              <select id="ancCompSelect" class="clean-select"></select>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:4px;">
+              <label style="font-size:12px; font-weight:600; color:var(--ink-secondary);">Site Sequence Preview</label>
+              <select id="ancPreviewMode" class="clean-select" onchange="renderAncestorsReport()">
+                <option value="all">Full Scale-Aware MAP Sequence</option>
+                <option value="global-core">Global Core Columns Only</option>
+              </select>
+            </div>
+            <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--ink); cursor:pointer; padding-bottom:6px;">
+              <input type="checkbox" id="ancOptBl" checked />
+              Optimize branch lengths &amp; Codon &omega; (ML)
+            </label>
+          </div>
+
+          <div id="ancResultBox" style="display:none; background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:12px 14px; flex-direction:column; gap:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <strong id="ancResultHeadline" style="font-size:13.5px; color:var(--ink);">Ancestral reconstruction complete</strong>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button class="btn btn-sm" onclick="downloadAncestorsFile('fasta_all')">&#8595; Ancestors FASTA (.anc.fa)</button>
+                <button class="btn btn-sm" onclick="downloadAncestorsFile('fasta_global_core')">&#8595; Global Core FASTA</button>
+                <button class="btn btn-sm" onclick="downloadAncestorsFile('profiles_tsv')">&#8595; Site Posteriors (.state.tsv)</button>
+                <button class="btn btn-sm" onclick="downloadAncestorsFile('json')">&#8595; Full Report (.anc.json)</button>
+              </div>
+            </div>
+            <div id="ancCompTabs" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+            <div id="ancNodeTableWrap" style="overflow-x:auto;"></div>
+            <div id="ancNodeDetailWrap" style="display:flex; flex-direction:column; gap:8px;"></div>
+            <div id="ancBubbleTableWrap" style="overflow-x:auto;"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- STANDALONE DOSSIER & EXPORTS -->
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
         <div style="display:flex; align-items:center; gap:8px;">
@@ -2647,6 +2698,9 @@
     let activeDrawerNodeId = null;
     let lastDossierHtml = '';
     let lastSubsetPayload = null;
+    let lastAncestorsPayload = null;
+    let activeAncCompIdx = 0;
+    let activeAncNodeIdx = 0;
 
     // Walkthrough state
     let walkthroughActive = false;
@@ -2772,6 +2826,9 @@
       if (fromStage <= 1) {
         alignPayload = null;
         lastSubsetPayload = null;
+        lastAncestorsPayload = null;
+        activeAncCompIdx = 0;
+        activeAncNodeIdx = 0;
         lastDossierHtml = '';
         activeCompIdx = 0;
         msaHighlightCols = null;
@@ -2782,6 +2839,8 @@
         document.getElementById('stepState3').textContent = '—';
         const subBox = document.getElementById('subResultBox');
         if (subBox) subBox.style.display = 'none';
+        const ancBox = document.getElementById('ancResultBox');
+        if (ancBox) ancBox.style.display = 'none';
       }
       updateStepperAndFooterStates();
     }
@@ -3906,6 +3965,11 @@
       msaHighlightCols = null;
       lastDossierHtml = '';
       lastSubsetPayload = null;
+      lastAncestorsPayload = null;
+      activeAncCompIdx = 0;
+      activeAncNodeIdx = 0;
+      const ancBox = document.getElementById('ancResultBox');
+      if (ancBox) ancBox.style.display = 'none';
       document.getElementById('stepState1').textContent = `K=${l.num_homology_components}`;
       const totCols = l.components.reduce((a, c) => a + c.num_columns, 0);
       document.getElementById('stepState2').textContent = `${totCols} cols`;
@@ -5163,6 +5227,11 @@
         cs.innerHTML = `<option value="-1">All Components (K=${comps.length})</option>` +
           comps.map(c => `<option value="${c.component_id}">Comp #${c.component_id} (${c.sequence_ids.length} seqs, ${c.num_columns} cols)</option>`).join('');
       }
+      const acs = document.getElementById('ancCompSelect');
+      if (acs) {
+        acs.innerHTML = `<option value="-1">All Components (K=${comps.length})</option>` +
+          comps.map(c => `<option value="${c.component_id}">Comp #${c.component_id} (${c.sequence_ids.length} seqs, ${c.num_columns} cols)</option>`).join('');
+      }
       populateSubsetCladeOptions();
     }
 
@@ -5237,6 +5306,211 @@
     window.openSubsetAsActive = () => {
       if (!lastSubsetPayload) return;
       loadHnexDirectly(lastSubsetPayload.hnex_text, `${currentDatasetLabel.replace(/\.[^.]+$/, '')}.subset.hnex`);
+    };
+
+    window.runWasmAncestors = async function() {
+      if (!alignPayload) return;
+      const btn = document.getElementById('btnRunAncestors');
+      const compId = parseInt(document.getElementById('ancCompSelect')?.value || '-1', 10);
+      const optimizeBranchLengths = Boolean(document.getElementById('ancOptBl')?.checked);
+      try {
+        if (btn) btn.disabled = true;
+        setEngineLed('busy', 'Reconstructing Ancestors...');
+        const res = await callWorker({
+          type: 'reconstruct_ancestors',
+          compId,
+          optimizeBranchLengths,
+        });
+        lastAncestorsPayload = JSON.parse(res.jsonStr);
+        lastAncestorsPayload.wallMs = res.wallMs || 0;
+        activeAncCompIdx = 0;
+        activeAncNodeIdx = 0;
+        const box = document.getElementById('ancResultBox');
+        if (box) box.style.display = 'flex';
+        window.renderAncestorsReport();
+        setEngineLed('ready', 'ASR Complete');
+      } catch (err) {
+        setEngineLed('error', 'ASR Error');
+        alert('Ancestral Reconstruction Error: ' + (err?.message || err));
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+
+    window.selectAncComp = function(idx) {
+      activeAncCompIdx = idx;
+      activeAncNodeIdx = 0;
+      window.renderAncestorsReport();
+    };
+
+    window.selectAncNode = function(idx) {
+      activeAncNodeIdx = idx;
+      window.renderAncestorsReport();
+    };
+
+    window.renderAncestorsReport = function() {
+      const box = document.getElementById('ancResultBox');
+      if (!lastAncestorsPayload || !Array.isArray(lastAncestorsPayload.reports) || !lastAncestorsPayload.reports.length) {
+        if (box) box.style.display = 'none';
+        return;
+      }
+      const reports = lastAncestorsPayload.reports;
+      if (activeAncCompIdx >= reports.length) activeAncCompIdx = 0;
+      const rep = reports[activeAncCompIdx];
+      const totNodes = reports.reduce((a, r) => a + (r.nodes?.length || 0), 0);
+      const totBubbles = reports.reduce((a, r) => a + (r.bubble_profiles?.length || 0), 0);
+      const wallTxt = lastAncestorsPayload.wallMs != null ? ` in ${Number(lastAncestorsPayload.wallMs).toFixed(1)} ms` : '';
+      document.getElementById('ancResultHeadline').textContent =
+        `Reconstructed ${totNodes} internal node(s) and ${totBubbles} horizon bubble profile(s) across ${reports.length} component(s)${wallTxt}`;
+
+      const tabsEl = document.getElementById('ancCompTabs');
+      if (tabsEl) {
+        tabsEl.innerHTML = reports.map((r, i) => {
+          const active = i === activeAncCompIdx;
+          return `<button class="btn btn-sm ${active ? 'btn-primary' : ''}" onclick="selectAncComp(${i})">Comp #${r.component_id} (${escapeHtml(r.mode)} • lnL=${r.log_likelihood.toFixed(1)} • TL=${r.tree_length.toFixed(3)})</button>`;
+        }).join('');
+      }
+
+      const nodes = rep.nodes || [];
+      if (activeAncNodeIdx >= nodes.length) activeAncNodeIdx = 0;
+      const nodeWrap = document.getElementById('ancNodeTableWrap');
+      if (nodeWrap) {
+        if (!nodes.length) {
+          nodeWrap.innerHTML = `<div style="font-size:12.5px; color:var(--ink-secondary);">No internal ancestral nodes in this component (&lt;2 sequences).</div>`;
+        } else {
+          nodeWrap.innerHTML = `
+            <div class="table-wrap" style="border:1px solid var(--border); border-radius:8px; max-height:260px; overflow-y:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Internal Node</th>
+                    <th>Descendant Clade</th>
+                    <th style="text-align:right;">Present Cols</th>
+                    <th style="text-align:right;">Mean MAP Post.</th>
+                    <th style="text-align:right;">Mean Entropy (bits)</th>
+                    <th>Inspect</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${nodes.map((n, idx) => {
+                    const sel = idx === activeAncNodeIdx;
+                    const leavesTxt = (n.descendant_leaves || []).join(', ');
+                    const shortLeaves = leavesTxt.length > 56 ? leavesTxt.slice(0, 53) + '...' : leavesTxt;
+                    return `<tr style="${sel ? 'background:var(--accent-bg, rgba(15,118,110,0.08)); font-weight:600;' : ''}">
+                      <td><code>${escapeHtml(n.label)}</code></td>
+                      <td title="${escapeHtml(leavesTxt)}">${escapeHtml(shortLeaves)} <span style="color:var(--ink-muted);">(${n.descendant_leaves.length})</span></td>
+                      <td style="text-align:right;">${n.num_present_cols}</td>
+                      <td style="text-align:right;">${(n.mean_map_posterior * 100).toFixed(2)}%</td>
+                      <td style="text-align:right;">${n.mean_entropy_bits.toFixed(3)}</td>
+                      <td><button class="btn btn-sm ${sel ? 'btn-primary' : ''}" onclick="selectAncNode(${idx})">${sel ? 'Selected' : 'View Sites'}</button></td>
+                    </tr>`;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>`;
+        }
+      }
+
+      const detailWrap = document.getElementById('ancNodeDetailWrap');
+      if (detailWrap) {
+        const node = nodes[activeAncNodeIdx];
+        if (!node) {
+          detailWrap.innerHTML = '';
+        } else {
+          const previewMode = document.getElementById('ancPreviewMode')?.value || 'all';
+          const seqStr = previewMode === 'global-core' ? node.map_sequence_global_core : node.map_sequence;
+          const alpha = rep.alphabet || [];
+          const ambiguous = (node.sites || [])
+            .filter(s => s.present && !s.is_gap && s.map_posterior < 0.95)
+            .sort((a, b) => a.map_posterior - b.map_posterior)
+            .slice(0, 12);
+          const ambRows = ambiguous.map(s => {
+            const topStates = (s.probs || [])
+              .map((p, k) => ({ st: alpha[k] || String(k), p }))
+              .filter(x => x.p >= 0.01)
+              .sort((a, b) => b.p - a.p)
+              .slice(0, 4)
+              .map(x => `${escapeHtml(x.st)}:${(x.p * 100).toFixed(1)}%`)
+              .join('  ');
+            return `<tr>
+              <td>${s.col_index + 1}</td>
+              <td><code>${escapeHtml(s.scale)}</code></td>
+              <td><code>${escapeHtml(s.map_state)}</code></td>
+              <td style="text-align:right;">${(s.map_posterior * 100).toFixed(1)}%</td>
+              <td style="text-align:right;">${s.entropy_bits.toFixed(3)}</td>
+              <td><code>${topStates}</code></td>
+            </tr>`;
+          }).join('');
+          detailWrap.innerHTML = `
+            <div style="font-size:12px; color:var(--ink-secondary); display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px;">
+              <span><strong>Selected Node:</strong> <code>${escapeHtml(node.label)}</code> &bull; Newick TL=${rep.tree_length.toFixed(4)}</span>
+              <span>${previewMode === 'global-core' ? 'GlobalCore columns only' : 'Full scale-aware MAP (clade-absent sites = -)'}</span>
+            </div>
+            <pre class="aln-pre" style="max-height:110px; white-space:pre-wrap; word-break:break-all;">&gt;${escapeHtml(node.label)}_comp${rep.component_id}
+${escapeHtml(seqStr)}</pre>
+            ${ambiguous.length ? `
+              <div style="font-size:12px; font-weight:600; color:var(--ink-secondary);">Lowest-Confidence / Multi-State Posterior Sites (PP &lt; 95%, top ${ambiguous.length})</div>
+              <div class="table-wrap" style="border:1px solid var(--border); border-radius:8px;">
+                <table class="data-table">
+                  <thead><tr><th>Col</th><th>Scale</th><th>MAP</th><th style="text-align:right;">MAP Post.</th><th style="text-align:right;">Entropy</th><th>Top Posterior Distribution</th></tr></thead>
+                  <tbody>${ambRows}</tbody>
+                </table>
+              </div>` : `<div style="font-size:12px; color:var(--ink-secondary);">All present aligned sites at <code>${escapeHtml(node.label)}</code> have MAP posterior &ge; 95%.</div>`}`;
+        }
+      }
+
+      const bubbleWrap = document.getElementById('ancBubbleTableWrap');
+      if (bubbleWrap) {
+        const bubbles = rep.bubble_profiles || [];
+        if (!bubbles.length) {
+          bubbleWrap.innerHTML = `<div style="font-size:12px; color:var(--ink-secondary);">No unaligned Horizon Bubbles detected in Comp #${rep.component_id}.</div>`;
+        } else {
+          bubbleWrap.innerHTML = `
+            <div style="font-size:12px; font-weight:600; color:var(--ink-secondary); margin-bottom:6px;">Horizon Bubble Non-Positional Ancestral Profiles (Unaligned Modules)</div>
+            <div class="table-wrap" style="border:1px solid var(--border); border-radius:8px;">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Bubble</th>
+                    <th>Split Node</th>
+                    <th style="text-align:right;">Clades (L/R)</th>
+                    <th style="text-align:right;">Mean Len (L / R)</th>
+                    <th style="text-align:right;">Mean Hydro (L / R)</th>
+                    <th style="text-align:right;">Mean Charge (L / R)</th>
+                    <th>Biophys Class</th>
+                    <th style="text-align:right;">Macro Gain</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${bubbles.map(b => `<tr>
+                    <td>#${b.bubble_idx}</td>
+                    <td><code>${escapeHtml(b.split_label)}</code></td>
+                    <td style="text-align:right;">${b.left_clade_size} / ${b.right_clade_size}</td>
+                    <td style="text-align:right;">${b.left_mean_len.toFixed(1)} / ${b.right_mean_len.toFixed(1)}</td>
+                    <td style="text-align:right;">${b.left_mean_hydro.toFixed(2)} / ${b.right_mean_hydro.toFixed(2)}</td>
+                    <td style="text-align:right;">${b.left_mean_charge.toFixed(2)} / ${b.right_mean_charge.toFixed(2)}</td>
+                    <td><code>${escapeHtml(b.dominant_biophys_class || '—')}</code></td>
+                    <td style="text-align:right;">${b.macro_biophys_gain_nats.toFixed(2)} nats</td>
+                  </tr>`).join('')}
+                </tbody>
+              </table>
+            </div>`;
+        }
+      }
+    };
+
+    window.downloadAncestorsFile = (kind) => {
+      if (!lastAncestorsPayload) return;
+      const base = currentDatasetLabel.replace(/\.[^.]+$/, '');
+      if (kind === 'fasta_all') {
+        downloadBlob(`${base}.ancestors.fa`, lastAncestorsPayload.fasta_all, 'text/plain');
+      } else if (kind === 'fasta_global_core') {
+        downloadBlob(`${base}.ancestors.global_core.fa`, lastAncestorsPayload.fasta_global_core, 'text/plain');
+      } else if (kind === 'profiles_tsv') {
+        downloadBlob(`${base}.ancestors.state.tsv`, lastAncestorsPayload.profiles_tsv, 'text/tab-separated-values');
+      } else if (kind === 'json') {
+        downloadBlob(`${base}.ancestors.json`, JSON.stringify(lastAncestorsPayload.reports, null, 2), 'application/json');
+      }
     };
 
     function renderStage3View() {
@@ -5552,6 +5826,7 @@
       stage0Data,
       alignPayload,
       lastSubsetPayload,
+      lastAncestorsPayload,
     });
 
     // Boot

@@ -5,6 +5,10 @@ use std::process;
 use std::time::Instant;
 
 use squint::alphabet::{parse_sequences_str, SeqMode};
+use squint::ancestors::{
+    reconstruct_ancestors, write_ancestors_fasta_str, write_ancestors_profiles_tsv_str,
+    AncestorsOptions,
+};
 use squint::evaluate_against_reference_msa;
 use squint::multiseq::analyze_unaligned_cohort;
 use squint::storage::{
@@ -16,7 +20,8 @@ fn print_usage() {
     eprintln!(
         "SQUINT v0.1.0 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
-           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [-T threads] [--eval-ref]\n  \
+           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]\n  \
+           squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]\n  \
            squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
            squint subset  <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
            squint inspect <in.hdb|in.hnex>\n"
@@ -215,6 +220,159 @@ fn cmd_subset(args: &[String]) {
     );
 }
 
+fn cmd_ancestors(args: &[String]) {
+    let mut in_path: Option<String> = None;
+    let mut out_fa: Option<String> = None;
+    let mut out_tsv: Option<String> = None;
+    let mut out_json: Option<String> = None;
+    let mut tree_path: Option<String> = None;
+    let mut comp_id: Option<usize> = None;
+    let mut global_core_only = false;
+    let mut no_opt_bl = false;
+    let mut threads: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                out_fa = args.get(i).cloned();
+            }
+            "--profiles" | "--tsv" => {
+                i += 1;
+                out_tsv = args.get(i).cloned();
+            }
+            "-j" | "--json" => {
+                i += 1;
+                out_json = args.get(i).cloned();
+            }
+            "--tree" => {
+                i += 1;
+                tree_path = args.get(i).cloned();
+            }
+            "--component" => {
+                i += 1;
+                let v = args.get(i).unwrap_or_else(|| process::exit(1));
+                comp_id = Some(v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("Invalid --component '{v}': {e}");
+                    process::exit(1);
+                }));
+            }
+            "--scale" => {
+                i += 1;
+                let v = args.get(i).map(|s| s.as_str()).unwrap_or("");
+                match v {
+                    "all" => global_core_only = false,
+                    "global-core" => global_core_only = true,
+                    other => {
+                        eprintln!("Invalid --scale '{other}'. Expected all|global-core.");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--no-opt-bl" => {
+                no_opt_bl = true;
+            }
+            "-T" | "--threads" => {
+                i += 1;
+                if let Some(t) = args.get(i) {
+                    threads = t.parse::<usize>().ok();
+                }
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            arg if !arg.starts_with('-') && in_path.is_none() => {
+                in_path = Some(arg.to_string());
+            }
+            other => {
+                eprintln!("Unrecognized ancestors argument: {other}");
+                print_usage();
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(ip) = in_path else {
+        eprintln!("Usage: squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk]");
+        process::exit(1);
+    };
+
+    if let Some(t) = threads {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(t.max(1))
+            .build_global();
+    }
+
+    let arch = match read_archive_auto(Path::new(&ip)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Failed reading archive '{ip}': {e}");
+            process::exit(1);
+        }
+    };
+    let fixed_tree_newick = tree_path.map(|tp| {
+        fs::read_to_string(&tp).unwrap_or_else(|e| {
+            eprintln!("Failed reading tree '{}': {e}", tp);
+            process::exit(1);
+        })
+    });
+    let opts = AncestorsOptions {
+        fixed_tree_newick,
+        component_id: comp_id,
+        optimize_branch_lengths: !no_opt_bl,
+    };
+
+    let t0 = Instant::now();
+    let reports = match reconstruct_ancestors(&arch, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Ancestral reconstruction failed: {e}");
+            process::exit(1);
+        }
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    for rep in &reports {
+        eprintln!(
+            "[squint ancestors] comp={} | mode={:?} | nodes={} | lnL={:.2} | tree_len={:.4} | bubbles={} | time={:.1} ms",
+            rep.component_id,
+            rep.mode,
+            rep.nodes.len(),
+            rep.log_likelihood,
+            rep.tree_length,
+            rep.bubble_profiles.len(),
+            elapsed_ms,
+        );
+    }
+
+    if out_fa.is_none() && out_tsv.is_none() && out_json.is_none() {
+        print!("{}", write_ancestors_fasta_str(&reports, global_core_only));
+        return;
+    }
+    if let Some(ref p) = out_fa {
+        if let Err(e) = fs::write(p, write_ancestors_fasta_str(&reports, global_core_only)) {
+            eprintln!("Failed writing ancestral FASTA '{p}': {e}");
+            process::exit(1);
+        }
+    }
+    if let Some(ref p) = out_tsv {
+        if let Err(e) = fs::write(p, write_ancestors_profiles_tsv_str(&reports)) {
+            eprintln!("Failed writing ancestral profiles TSV '{p}': {e}");
+            process::exit(1);
+        }
+    }
+    if let Some(ref p) = out_json {
+        let j = serde_json::to_string_pretty(&reports).unwrap();
+        if let Err(e) = fs::write(p, j) {
+            eprintln!("Failed writing ancestral JSON '{p}': {e}");
+            process::exit(1);
+        }
+    }
+}
+
 fn cmd_inspect(args: &[String]) {
     let Some(ip) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Usage: squint inspect <in.hdb|in.hnex>");
@@ -237,6 +395,10 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "ancestors" => {
+            cmd_ancestors(&args[2..]);
+            return;
+        }
         "convert" => {
             cmd_convert(&args[2..]);
             return;
@@ -257,6 +419,11 @@ fn main() {
     let mut out_hnex: Option<String> = None;
     let mut out_hdb: Option<String> = None;
     let mut out_json: Option<String> = None;
+    let mut run_ancestors = false;
+    let mut anc_fasta_path: Option<String> = None;
+    let mut anc_profiles_path: Option<String> = None;
+    let mut anc_json_path: Option<String> = None;
+    let mut fixed_tree_path: Option<String> = None;
     let mut mode_opt: Option<SeqMode> = None;
     let mut threads: Option<usize> = None;
     let mut eval_ref = false;
@@ -283,6 +450,28 @@ fn main() {
             "-j" | "--json" => {
                 i += 1;
                 out_json = args.get(i).cloned();
+            }
+            "--ancestors" => {
+                run_ancestors = true;
+            }
+            "--anc-fasta" => {
+                i += 1;
+                run_ancestors = true;
+                anc_fasta_path = args.get(i).cloned();
+            }
+            "--anc-profiles" => {
+                i += 1;
+                run_ancestors = true;
+                anc_profiles_path = args.get(i).cloned();
+            }
+            "--anc-json" => {
+                i += 1;
+                run_ancestors = true;
+                anc_json_path = args.get(i).cloned();
+            }
+            "--tree" => {
+                i += 1;
+                fixed_tree_path = args.get(i).cloned();
             }
             "--mode" => {
                 i += 1;
@@ -423,6 +612,7 @@ fn main() {
     let mut arch_opt: Option<HierarchicalArchive> = None;
     let need_arch = out_hnex.is_some()
         || out_hdb.is_some()
+        || run_ancestors
         || out_path.as_deref().map_or(false, |p| {
             let low = p.to_ascii_lowercase();
             low.ends_with(".hnex")
@@ -508,6 +698,58 @@ fn main() {
         if let Err(e) = fs::write(&j_path, j) {
             eprintln!("Failed to write JSON '{}': {}", j_path, e);
             process::exit(1);
+        }
+    }
+
+    if run_ancestors {
+        let fixed_tree_newick = fixed_tree_path.map(|tp| {
+            fs::read_to_string(&tp).unwrap_or_else(|e| {
+                eprintln!("Failed reading tree '{}': {e}", tp);
+                process::exit(1);
+            })
+        });
+        let opts = AncestorsOptions {
+            fixed_tree_newick,
+            component_id: None,
+            optimize_branch_lengths: true,
+        };
+        let reports = match reconstruct_ancestors(arch_opt.as_ref().unwrap(), &opts) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("Ancestral reconstruction failed: {e}");
+                process::exit(1);
+            }
+        };
+        for rep in &reports {
+            eprintln!(
+                "  [Ancestors Comp #{}] nodes={} | lnL={:.2} | tree_len={:.4} | bubbles={}",
+                rep.component_id,
+                rep.nodes.len(),
+                rep.log_likelihood,
+                rep.tree_length,
+                rep.bubble_profiles.len(),
+            );
+        }
+        if let Some(ref p) = anc_fasta_path {
+            if let Err(e) = fs::write(p, write_ancestors_fasta_str(&reports, false)) {
+                eprintln!("Failed writing ancestral FASTA '{p}': {e}");
+                process::exit(1);
+            }
+        } else if anc_profiles_path.is_none() && anc_json_path.is_none() {
+            print!("{}", write_ancestors_fasta_str(&reports, false));
+        }
+        if let Some(ref p) = anc_profiles_path {
+            if let Err(e) = fs::write(p, write_ancestors_profiles_tsv_str(&reports)) {
+                eprintln!("Failed writing ancestral profiles TSV '{p}': {e}");
+                process::exit(1);
+            }
+        }
+        if let Some(ref p) = anc_json_path {
+            let j = serde_json::to_string_pretty(&reports).unwrap();
+            if let Err(e) = fs::write(p, j) {
+                eprintln!("Failed writing ancestral JSON '{p}': {e}");
+                process::exit(1);
+            }
         }
     }
 }

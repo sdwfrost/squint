@@ -677,6 +677,16 @@ PY</pre>
         <div class="callout">
           <strong>JSON Option:</strong> Passing <code>-j ledger.json</code> stores the exact same intervals in <code>components[c]["horizon_bubbles"]</code> alongside <code>unaligned_seqs</code> — useful in notebooks or JavaScript/R pipelines without SQLite.
         </div>
+        <h3>Scale-Aware Ancestral Sequences &amp; Profiles (<code>squint ancestors</code>)</h3>
+        <p>SQUINT carries hierarchy boundaries directly into marginal <strong>Inside&ndash;Outside ancestral state reconstruction</strong>: positional <code>GlobalFine</code> and <code>CladeLocalFine</code> cores use empirical Bayes posteriors (4-rate &Gamma; under JTT/K2P or the 61-state codon generator with ML branch lengths &amp; &omega;, plus optional <code>--tree fixed.nwk</code>), ancestors outside a clade-restricted module abstain with <code>-</code> rather than fabricating homology, and unaligned <strong>Horizon Bubbles</strong> report non-positional length, hydropathy, net charge, and dominant biophysical class profiles across splits.</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>Bash &mdash; CLI ancestral reconstruction (inline or from archive)</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>./target/release/squint docs/examples/cd2_homolog.fa --mode codon \
+  --ancestors --anc-fasta tutorial_runs/cd2.anc.fa --anc-profiles tutorial_runs/cd2.anc.tsv
+
+./target/release/squint ancestors tutorial_runs/cd2.hdb \
+  -o tutorial_runs/cd2.anc.fa --profiles tutorial_runs/cd2.anc.tsv --tree fixed.nwk</pre>
+        </div>
       </section>
 
       <!-- SECTION 7 -->
@@ -688,7 +698,7 @@ PY</pre>
           <li><strong>Stage 0 (QA):</strong> Audit sequence lengths, frames, reverse strands, and the Fixed-Share $M_0$ complexity baseline.</li>
           <li><strong>Stage 1 (Components):</strong> Examine disconnected components ($K \ge 1$), MDL gains, repaired frameshifts, and clickable guide-tree clades.</li>
           <li><strong>Stage 2 (Alignment):</strong> Pan the color-coded matrix (<code>GlobalFine</code>, <code>CladeLocalFine</code>, <code>LineagePrivate</code>), toggle universal-core filtering, and inspect every Horizon Bubble interval.</li>
-          <li><strong>Stage 3 (Dossier):</strong> Run the in-browser <strong>Surgical Subsetter</strong> by component, clade node, taxon list, or coordinate window and export flat FASTA, <code>.hnex</code>, JSON, or standalone HTML dossiers.</li>
+          <li><strong>Stage 3 (Dossier):</strong> Run the in-browser <strong>Surgical Subsetter</strong> (by component, clade node, taxon list, or coordinate window), launch <strong>Scale-Aware Ancestral Sequences &amp; Profiles</strong> (MAP sequences, uncertain site posteriors, and Horizon Bubble biophysical profiles), and export <code>.anc.fa</code>, <code>.state.tsv</code>, <code>.hnex</code>, JSON, or standalone HTML dossiers.</li>
         </ol>
       </section>
 
@@ -707,6 +717,7 @@ PY</pre>
               <tr><td>Extract clade-restricted block + clade</td><td><code>squint subset out.hdb --clade N12 -o clade.fa</code></td></tr>
               <tr><td>Slice 1-based genomic region</td><td><code>squint subset out.hdb --region SeqID:1-300 -o region.fa</code></td></tr>
               <tr><td>Lossless format conversion</td><td><code>squint convert out.hnex -o out.hdb</code></td></tr>
+              <tr><td>Reconstruct ancestors &amp; bubble profiles</td><td><code>squint ancestors out.hdb -o out.anc.fa --profiles out.anc.tsv [--tree fixed.nwk]</code></td></tr>
             </tbody>
           </table>
         </div>

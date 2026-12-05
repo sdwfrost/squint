@@ -1,0 +1,399 @@
+{
+  "randall2016_dsred": {
+    "blind_protein": {
+      "matched_internal_nodes": 13,
+      "expected_internal_nodes": 17,
+      "bipartition_precision_pct": 75.0,
+      "total_sites": 2925,
+      "total_errors": 79,
+      "accuracy_pct": 97.299,
+      "root_node21_errors": 12,
+      "var_sites_scored": 1404,
+      "var_errors": 79,
+      "var_accuracy_pct": 94.373,
+      "mean_posterior_on_true_state": 0.97045,
+      "brier_score": 0.04464,
+      "nll_bits_per_site": 0.15541,
+      "top2_accuracy_pct": 99.419,
+      "cred95_coverage_pct": 98.67,
+      "log_likelihood": -2517.87,
+      "per_node_errors": {
+        "Node21": 12,
+        "Node22": 10,
+        "Node23": 10,
+        "Node24": 3,
+        "Node25": 7,
+        "Node26": 2,
+        "Node28": 6,
+        "Node30": 8,
+        "Node31": 6,
+        "Node33": 4,
+        "Node34": 4,
+        "Node36": 4,
+        "Node37": 3
+      },
+      "runtime_ms": 1539.3
+    },
+    "fixed_tree_protein": {
+      "matched_internal_nodes": 17,
+      "expected_internal_nodes": 17,
+      "bipartition_precision_pct": 100.0,
+      "total_sites": 3825,
+      "total_errors": 93,
+      "accuracy_pct": 97.569,
+      "root_node21_errors": 18,
+      "var_sites_scored": 1836,
+      "var_errors": 93,
+      "var_accuracy_pct": 94.935,
+      "mean_posterior_on_true_state": 0.97476,
+      "brier_score": 0.03594,
+      "nll_bits_per_site": 0.12127,
+      "top2_accuracy_pct": 99.608,
+      "cred95_coverage_pct": 99.06,
+      "log_likelihood": -2527.01,
+      "per_node_errors": {
+        "Node21": 18,
+        "Node22": 9,
+        "Node23": 6,
+        "Node24": 3,
+        "Node25": 7,
+        "Node26": 2,
+        "Node27": 5,
+        "Node28": 6,
+        "Node29": 2,
+        "Node30": 7,
+        "Node31": 5,
+        "Node32": 4,
+        "Node33": 4,
+        "Node34": 5,
+        "Node35": 3,
+        "Node36": 4,
+        "Node37": 3
+      },
+      "runtime_ms": 1548.8
+    },
+    "blind_codon": {
+      "matched_internal_nodes": 12,
+      "expected_internal_nodes": 17,
+      "bipartition_precision_pct": 68.75,
+      "total_sites": 2700,
+      "total_errors": 68,
+      "accuracy_pct": 97.481,
+      "root_node21_errors": 12,
+      "var_sites_scored": 1296,
+      "var_errors": 68,
+      "var_accuracy_pct": 94.753,
+      "mean_posterior_on_true_state": 0.97285,
+      "brier_score": 0.04206,
+      "nll_bits_per_site": 0.21028,
+      "top2_accuracy_pct": 99.333,
+      "cred95_coverage_pct": 98.52,
+      "log_likelihood": -2708.31,
+      "per_node_errors": {
+        "Node21": 12,
+        "Node22": 9,
+        "Node24": 3,
+        "Node25": 8,
+        "Node26": 2,
+        "Node28": 3,
+        "Node30": 9,
+        "Node31": 7,
+        "Node33": 6,
+        "Node34": 3,
+        "Node36": 3,
+        "Node37": 3
+      },
+      "runtime_ms": 2000.5
+    },
+    "fixed_tree_codon": {
+      "matched_internal_nodes": 17,
+      "expected_internal_nodes": 17,
+      "bipartition_precision_pct": 100.0,
+      "total_sites": 3825,
+      "total_errors": 92,
+      "accuracy_pct": 97.595,
+      "root_node21_errors": 11,
+      "var_sites_scored": 1836,
+      "var_errors": 92,
+      "var_accuracy_pct": 94.989,
+      "mean_posterior_on_true_state": 0.97492,
+      "brier_score": 0.0414,
+      "nll_bits_per_site": 0.19158,
+      "top2_accuracy_pct": 99.373,
+      "cred95_coverage_pct": 98.41,
+      "log_likelihood": -2696.59,
+      "per_node_errors": {
+        "Node21": 11,
+        "Node22": 9,
+        "Node23": 4,
+        "Node24": 3,
+        "Node25": 8,
+        "Node26": 2,
+        "Node27": 3,
+        "Node28": 5,
+        "Node29": 1,
+        "Node30": 11,
+        "Node31": 7,
+        "Node32": 6,
+        "Node33": 5,
+        "Node34": 6,
+        "Node35": 4,
+        "Node36": 4,
+        "Node37": 3
+      },
+      "runtime_ms": 1995.1
+    }
+  },
+  "sanson2002_ssu_rdna": {
+    "blind_dna": {
+      "matched_nodes": 15,
+      "expected_nodes": 15,
+      "total_nt": 33476,
+      "total_errors": 23,
+      "substitutions": 11,
+      "indels": 12,
+      "accuracy_pct": 99.9313,
+      "root_errors": 10,
+      "runtime_ms": 1108.9,
+      "per_node": {
+        "root": {
+          "errs": 10,
+          "subs": 7,
+          "indels": 3,
+          "len": 2234
+        },
+        "2.1": {
+          "errs": 3,
+          "subs": 1,
+          "indels": 2,
+          "len": 2233
+        },
+        "2.2": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2234
+        },
+        "3.1": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2230
+        },
+        "3.2": {
+          "errs": 2,
+          "subs": 1,
+          "indels": 1,
+          "len": 2230
+        },
+        "3.3": {
+          "errs": 3,
+          "subs": 2,
+          "indels": 1,
+          "len": 2232
+        },
+        "3.4": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2234
+        },
+        "4.1": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2230
+        },
+        "4.2": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2230
+        },
+        "4.3": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2229
+        },
+        "4.4": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2230
+        },
+        "4.5": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2231
+        },
+        "4.6": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2231
+        },
+        "4.7": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2234
+        },
+        "4.8": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2234
+        }
+      }
+    },
+    "fixed_tree_dna": {
+      "matched_nodes": 15,
+      "expected_nodes": 15,
+      "total_nt": 33476,
+      "total_errors": 25,
+      "substitutions": 13,
+      "indels": 12,
+      "accuracy_pct": 99.9253,
+      "root_errors": 12,
+      "runtime_ms": 1122.9,
+      "per_node": {
+        "root": {
+          "errs": 12,
+          "subs": 9,
+          "indels": 3,
+          "len": 2234
+        },
+        "2.1": {
+          "errs": 3,
+          "subs": 1,
+          "indels": 2,
+          "len": 2233
+        },
+        "2.2": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2234
+        },
+        "3.1": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2230
+        },
+        "3.2": {
+          "errs": 2,
+          "subs": 1,
+          "indels": 1,
+          "len": 2230
+        },
+        "3.3": {
+          "errs": 3,
+          "subs": 2,
+          "indels": 1,
+          "len": 2232
+        },
+        "3.4": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2234
+        },
+        "4.1": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2230
+        },
+        "4.2": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2230
+        },
+        "4.3": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2229
+        },
+        "4.4": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2230
+        },
+        "4.5": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2231
+        },
+        "4.6": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2231
+        },
+        "4.7": {
+          "errs": 1,
+          "subs": 0,
+          "indels": 1,
+          "len": 2234
+        },
+        "4.8": {
+          "errs": 0,
+          "subs": 0,
+          "indels": 0,
+          "len": 2234
+        }
+      }
+    }
+  },
+  "hillis1994_phage_t7": {
+    "blind_8_descendants": {
+      "matched_splits": 4,
+      "expected_splits": 5,
+      "seq_len_nt": 1091,
+      "stem_synapomorphies": 6,
+      "total_errors_vs_R": 12,
+      "accuracy_vs_R_pct": 98.9,
+      "errors_ex_unobservable_stem": 6,
+      "poly_errors_ex_stem": 6,
+      "mean_p_true_R_ex_stem": 0.99355,
+      "runtime_ms": 347.0
+    },
+    "fixed_8_descendants": {
+      "matched_splits": 5,
+      "expected_splits": 5,
+      "seq_len_nt": 1091,
+      "stem_synapomorphies": 6,
+      "total_errors_vs_R": 12,
+      "accuracy_vs_R_pct": 98.9,
+      "errors_ex_unobservable_stem": 6,
+      "poly_errors_ex_stem": 6,
+      "mean_p_true_R_ex_stem": 0.9944,
+      "runtime_ms": 323.3
+    },
+    "blind_9_with_stem_R": {
+      "matched_splits": 4,
+      "expected_splits": 5,
+      "root9_errors_vs_R": 6,
+      "root9_accuracy_pct": 99.45,
+      "mean_p_true_R_root9": 0.99323,
+      "mrca8_found": false,
+      "runtime_ms": 381.6
+    },
+    "fixed_9_with_stem_R": {
+      "matched_splits": 5,
+      "expected_splits": 5,
+      "root9_errors_vs_R": 6,
+      "root9_accuracy_pct": 99.45,
+      "mean_p_true_R_root9": 0.99467,
+      "mrca8_found": true,
+      "runtime_ms": 371.5
+    }
+  }
+}

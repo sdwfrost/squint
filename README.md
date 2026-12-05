@@ -60,7 +60,8 @@ The compiled binary is at `./target/release/squint`.
 
 ### Synopsis
 ```text
-squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [-T threads] [--eval-ref]
+squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]
+squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]
 squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>
 squint subset  <in.hnex|in.hdb> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]
 squint inspect <in.hdb|in.hnex>
@@ -90,6 +91,12 @@ squint inspect <in.hdb|in.hnex>
 
 # Convert losslessly between SQLite (.hdb), Hierarchical NEXUS (.hnex), and FASTA (.fa)
 ./target/release/squint convert mixed.hnex -o mixed.hdb
+
+# Reconstruct scale-aware marginal ancestral sequences, site posteriors, and Horizon Bubble profiles
+./target/release/squint ancestors cd2.hdb \
+  -o cd2.anc.fa \
+  --profiles cd2.anc.tsv \
+  -j cd2.anc.json
 ```
 
 ---
@@ -166,7 +173,7 @@ Indexed `squint subset --region` queries on `.hdb` archives complete in **`34.45
 
 ## Interactive WebAssembly Workbench (`docs/`)
 
-SQUINT includes a 100% client-side Rust + WebAssembly web application under [`docs/`](docs/index.html) designed for static GitHub Pages deployment via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) (see [`WEB_APP_UI_UX_SPEC.md`](WEB_APP_UI_UX_SPEC.md)). All sequence parsing (`FASTA`, `NEXUS`, `PHYLIP`, `.hnex`), Fixed-Share $M_0$ complexity auditing, component separation, codon frameshift repair, multi-scale alignment visualization, and surgical archive subsetting execute locally inside a dedicated Web Worker (`docs/worker.js`).
+SQUINT includes a 100% client-side Rust + WebAssembly web application under [`docs/`](docs/index.html) designed for static GitHub Pages deployment via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) (see [`WEB_APP_UI_UX_SPEC.md`](WEB_APP_UI_UX_SPEC.md)). All sequence parsing (`FASTA`, `NEXUS`, `PHYLIP`, `.hnex`), Fixed-Share $M_0$ complexity auditing, component separation, codon frameshift repair, multi-scale alignment visualization, surgical archive subsetting, and Stage 3 scale-aware ancestral sequence & profile reconstruction (`Inside-Outside ASR` + Horizon Bubble compositions) execute locally inside a dedicated Web Worker (`docs/worker.js`).
 
 ```bash
 # Preview the static WebAssembly workbench locally
@@ -191,9 +198,10 @@ wasm-pack build --target web --release --no-pack --out-dir docs/pkg
 │   ├── models.rs               # Parameter-free continuous-time Markov kernels & column mixtures
 │   ├── transducer.rs           # 5-state Kraft-tight Forward-Backward, chaining, & frameshift repair
 │   ├── multiseq.rs             # Progressive multi-scale profile aligner, scale labeling & LOO refine
+│   ├── ancestors.rs            # Scale-aware Inside-Outside marginal ASR, ML branch/ω fit & bubble profiles
 │   ├── storage.rs              # .hnex / .hdb (libsqlite3 FFI) / FASTA archives & indexed subsetting
-│   ├── lib.rs                  # Public library exports, WASM bindings & 31 unit/integration tests
-│   └── main.rs                 # CLI entrypoint (align, convert, subset, inspect)
+│   ├── lib.rs                  # Public library exports, WASM bindings & 38 unit/integration tests
+│   └── main.rs                 # CLI entrypoint (align, ancestors, convert, subset, inspect)
 └── benchmarks/                 # Self-contained benchmark harnesses, fixtures, CSV/JSON summaries, plots
 ```
 

@@ -10,6 +10,7 @@ export class WasmSquint {
     inspect_stage0(input_text: string, mode_str: string, deduplicate: boolean): string;
     load_hnex(hnex_text: string): string;
     constructor();
+    reconstruct_ancestors_cached(comp_id: number, optimize_branch_lengths: boolean): string;
     subset_cached(comp_id: number, clade: string, taxa_csv: string, region_str: string, global_core_only: boolean): string;
 }
 
@@ -24,6 +25,7 @@ export interface InitOutput {
     readonly wasmsquint_inspect_stage0: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly wasmsquint_load_hnex: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmsquint_new: () => number;
+    readonly wasmsquint_reconstruct_ancestors_cached: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmsquint_subset_cached: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

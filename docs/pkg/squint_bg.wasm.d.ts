@@ -8,6 +8,7 @@ export const wasmsquint_export_cached_hnex: (a: number) => [number, number, numb
 export const wasmsquint_inspect_stage0: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
 export const wasmsquint_load_hnex: (a: number, b: number, c: number) => [number, number, number, number];
 export const wasmsquint_new: () => number;
+export const wasmsquint_reconstruct_ancestors_cached: (a: number, b: number, c: number) => [number, number, number, number];
 export const wasmsquint_subset_cached: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;

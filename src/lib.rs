@@ -1,4 +1,5 @@
 pub mod alphabet;
+pub mod ancestors;
 pub mod hybrid;
 pub mod mdl;
 pub mod models;
@@ -671,6 +672,44 @@ pub fn subset_archive_json(
     serde_json::to_string(&payload).map_err(|e| format!("Failed serializing subset payload: {e}"))
 }
 
+#[derive(serde::Serialize)]
+struct AncestorsJsonPayload {
+    reports: Vec<ancestors::ComponentAncestorsReport>,
+    fasta_all: String,
+    fasta_global_core: String,
+    profiles_tsv: String,
+}
+
+/// Reconstructs scale-aware marginal ancestral states and bubble profiles for a
+/// cached archive (or a single component if `comp_id >= 0`), returning JSON for WASM/UI.
+pub fn reconstruct_ancestors_json(
+    arch: &storage::HierarchicalArchive,
+    comp_id: i32,
+    optimize_branch_lengths: bool,
+) -> Result<String, String> {
+    let opts = ancestors::AncestorsOptions {
+        fixed_tree_newick: None,
+        component_id: if comp_id >= 0 {
+            Some(comp_id as usize)
+        } else {
+            None
+        },
+        optimize_branch_lengths,
+    };
+    let reports = ancestors::reconstruct_ancestors(arch, &opts)?;
+    let fasta_all = ancestors::write_ancestors_fasta_str(&reports, false);
+    let fasta_global_core = ancestors::write_ancestors_fasta_str(&reports, true);
+    let profiles_tsv = ancestors::write_ancestors_profiles_tsv_str(&reports);
+    let payload = AncestorsJsonPayload {
+        reports,
+        fasta_all,
+        fasta_global_core,
+        profiles_tsv,
+    };
+    serde_json::to_string(&payload)
+        .map_err(|e| format!("Failed serializing ancestors payload: {e}"))
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub struct WasmSquint {
@@ -739,6 +778,18 @@ impl WasmSquint {
             JsValue::from_str("No alignment archive loaded in WASM worker cache.")
         })?;
         subset_archive_json(arch, comp_id, clade, taxa_csv, region_str, global_core_only)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn reconstruct_ancestors_cached(
+        &self,
+        comp_id: i32,
+        optimize_branch_lengths: bool,
+    ) -> Result<String, JsValue> {
+        let arch = self.last_arch.as_ref().ok_or_else(|| {
+            JsValue::from_str("No alignment archive loaded in WASM worker cache.")
+        })?;
+        reconstruct_ancestors_json(arch, comp_id, optimize_branch_lengths)
             .map_err(|e| JsValue::from_str(&e))
     }
 }
@@ -3871,10 +3922,133 @@ mod tests {
         assert_eq!(sub_val["num_seqs"], 2);
         assert_eq!(sub_val["total_cols"], 10);
 
+        let anc_json = crate::reconstruct_ancestors_json(&arch, 0, true).unwrap();
+        let anc_val: serde_json::Value = serde_json::from_str(&anc_json).unwrap();
+        assert_eq!(anc_val["reports"].as_array().unwrap().len(), 1);
+        assert!(!anc_val["fasta_all"].as_str().unwrap().is_empty());
+        assert!(!anc_val["profiles_tsv"].as_str().unwrap().is_empty());
+
         let phylip = " 2 9\nTax1      ATGGCTGAA\nTax2      ATGGCCGAA\n";
         let (phy_raw, _) = parse_sequences_str(phylip);
         assert_eq!(phy_raw.len(), 2);
         assert_eq!(phy_raw[0].id, "Tax1");
         assert_eq!(phy_raw[1].raw_bytes, b"ATGGCCGAA");
+    }
+
+    #[test]
+    fn test_ancestors_zero_divergence_and_simplex() {
+        // Test exact ancestral recovery + probability simplex normalization across DNA, Protein, Codon
+        for (mode, seq_a, seq_b, seq_c) in [
+            (
+                SeqMode::Dna,
+                "ACGTACGTACGTACGTACGTACGTACGTACGT",
+                "ACGTACGTACGTACGTACGTACGTACGTACGT",
+                "ACGTACGTACGTACGTACGTACGTACGTACGT",
+            ),
+            (
+                SeqMode::Protein,
+                "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ",
+                "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ",
+                "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQ",
+            ),
+            (
+                SeqMode::Codon,
+                "ATGGCTGAAGCTACTCAGATGGTTCTGAAAGACTTTATGGGTACTGAAGTTGCTGAA",
+                "ATGGCTGAAGCTACTCAGATGGTTCTGAAAGACTTTATGGGTACTGAAGTTGCTGAA",
+                "ATGGCTGAAGCTACTCAGATGGTTCTGAAAGACTTTATGGGTACTGAAGTTGCTGAA",
+            ),
+        ] {
+            let raw = vec![
+                RawSeq { id: "A".into(), raw_bytes: seq_a.as_bytes().to_vec() },
+                RawSeq { id: "B".into(), raw_bytes: seq_b.as_bytes().to_vec() },
+                RawSeq { id: "C".into(), raw_bytes: seq_c.as_bytes().to_vec() },
+            ];
+            let ledger = analyze_unaligned_cohort(&raw, Some(mode));
+            let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+            let reps = crate::ancestors::reconstruct_ancestors(
+                &arch,
+                &crate::ancestors::AncestorsOptions::with_defaults(),
+            )
+            .unwrap();
+            assert_eq!(reps.len(), 1);
+            assert_eq!(reps[0].nodes.len(), 2);
+            for nd in &reps[0].nodes {
+                assert_eq!(nd.map_sequence, seq_a);
+                assert!(nd.mean_map_posterior > 0.99);
+                for sp in &nd.sites {
+                    let s: f32 = sp.probs.iter().sum();
+                    assert!((s - 1.0).abs() < 1e-4, "Simplex sum {s} != 1.0");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_ancestors_scale_aware_tgfb2_and_gjd2() {
+        let tgfb2_raw = std::fs::read_to_string("docs/examples/tetrapod_tgfb2_prodomain.faa").unwrap();
+        let (seqs, _) = parse_sequences_str(&tgfb2_raw);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let reps = crate::ancestors::reconstruct_ancestors(
+            &arch,
+            &crate::ancestors::AncestorsOptions::with_defaults(),
+        )
+        .unwrap();
+        let comp = &reps[0];
+        let root_node = comp
+            .nodes
+            .iter()
+            .max_by_key(|n| n.descendant_leaves.len())
+            .unwrap();
+        let placental_node = comp
+            .nodes
+            .iter()
+            .find(|n| n.label == "N12")
+            .expect("Expected placental clade N12 in tgfb2");
+
+        // At tetrapod root, CladeLocalFine placental columns 178..=202 must abstain (present == false)
+        let root_absent = (178..=202)
+            .filter(|&c| !root_node.sites[c].present)
+            .count();
+        assert_eq!(root_absent, 25);
+        // Inside placental ancestor N12, all 25 sites must be present with non-empty profile
+        let plac_present = (178..=202)
+            .filter(|&c| placental_node.sites[c].present && !placental_node.sites[c].probs.is_empty())
+            .count();
+        assert_eq!(plac_present, 25);
+
+        let gjd2_raw = std::fs::read_to_string("docs/examples/tetrapod_gjd2_phase_transition.faa").unwrap();
+        let (g_seqs, _) = parse_sequences_str(&gjd2_raw);
+        let g_ledger = analyze_unaligned_cohort(&g_seqs, Some(SeqMode::Protein));
+        let g_arch = crate::storage::HierarchicalArchive::from_ledger(&g_ledger);
+        let g_reps = crate::ancestors::reconstruct_ancestors(
+            &g_arch,
+            &crate::ancestors::AncestorsOptions::with_defaults(),
+        )
+        .unwrap();
+        assert!(!g_reps[0].bubble_profiles.is_empty());
+        let b0 = &g_reps[0].bubble_profiles[0];
+        assert!(
+            (b0.left_mean_len - 4.0).abs() < 1e-6 && (b0.right_mean_len - 19.0).abs() < 1e-6,
+            "Expected GJD2 bubble len split 4 vs 19, got {} vs {}",
+            b0.left_mean_len,
+            b0.right_mean_len
+        );
+    }
+
+    #[test]
+    fn test_ancestors_frameshift_kringle_codon() {
+        let kr_raw = std::fs::read_to_string("docs/examples/kringle_frameshift.fa").unwrap();
+        let (seqs, _) = parse_sequences_str(&kr_raw);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Codon));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let reps = crate::ancestors::reconstruct_ancestors(
+            &arch,
+            &crate::ancestors::AncestorsOptions::with_defaults(),
+        )
+        .unwrap();
+        assert_eq!(reps[0].nodes.len(), 4);
+        let tsv = crate::ancestors::write_ancestors_profiles_tsv_str(&reps);
+        assert!(tsv.starts_with("Comp\tNode\tSite\tScale\tState\tp_max\tH_bits\tp_"));
     }
 }

@@ -465,6 +465,31 @@ Once extracted with zero alignment distortion, you can feed bubble sequences int
 
 *(Prefer JSON over SQLite? Every `-j ledger.json` exposes `ledger["components"][c]["horizon_bubbles"]` directly as JSON objects with `left_intervals`, `right_intervals`, `dominant_biophys_class`, `macro_biophys_gain_nats`, `delta_hydropathy`, and `delta_charge`, alongside `unaligned_seqs`.)*
 
+### Scale-Aware Ancestral Sequences & Profiles (`squint ancestors`)
+
+Because SQUINT separates universal cores, clade-restricted modules (`CladeLocalFine`), and unaligned Horizon Bubbles inside every hierarchical archive, **ancestral state reconstruction (ASR) respects the exact same horizon boundaries**:
+
+- Inside **positional cores**, SQUINT runs marginal **Inside–Outside** empirical Bayes ASR (`4`-rate discretized $\Gamma$ under JTT/K2P or the telescoping 61-state codon generator with ML branch lengths & global $\omega$, plus optional external topology via `--tree fixed.nwk`).
+- Outside a **`CladeLocalFine`** module's owning clade (`owner_node_id`), ancestors cleanly abstain (`-`) rather than inventing ancestral residues in lineages where the module was gained later.
+- Inside **Horizon Bubbles**, where positional homology is unidentifiable, SQUINT outputs **non-positional ancestral compositional profiles** (mean length, Kyte–Doolittle hydropathy, net charge, dominant biophysical class, and $\Delta$-nats gain across each split).
+
+```bash
+# 1. Reconstruct ancestors inline during alignment
+./target/release/squint docs/examples/cd2_homolog.fa --mode codon \
+  --ancestors \
+  --anc-fasta tutorial_runs/cd2.anc.fa \
+  --anc-profiles tutorial_runs/cd2.anc.tsv \
+  -j tutorial_runs/cd2.anc.json
+
+# 2. Or reconstruct from any saved .hdb / .hnex archive (optionally pinned to a fixed Newick tree)
+./target/release/squint ancestors tutorial_runs/cd2.hdb \
+  -o tutorial_runs/cd2.anc.fa \
+  --profiles tutorial_runs/cd2.anc.tsv \
+  --tree my_species_tree.nwk
+```
+
+Validated against published experimental evolution benchmarks (`benchmarks/run_experimental_asr_benchmark.py`, `benchmarks/experimental_asr_summary.json`), this yields **97.3–97.6%** protein/codon accuracy on Randall et al. (2016) ancestral `dsRed` libraries (with **98.4–99.1%** 95% credible-set coverage), **99.93%** on Sanson et al. (2002) yeast alcohol dehydrogenase DNA (15/15 nodes), and **98.9–99.45%** on Hillis et al. (1994) T7 experimental bacteriophage evolution.
+
 ---
 
 ## 7. Using the Browser WebAssembly Workbench
@@ -475,7 +500,7 @@ Everything in this tutorial runs natively inside your browser with zero installa
 2. **Stage 0 (`QA`):** Inspect sequence lengths, reading-frame stops, reverse-strand detection, and the $M_0$ Fixed-Share complexity baseline.
 3. **Stage 1 (`Components`):** See disconnected components ($K \ge 1$), pairwise MDL compression gains, frameshift surgery events, and the interactive guide tree. Click any internal node to inspect descendant taxa and bubbles merged at that step.
 4. **Stage 2 (`Alignment`):** Pan across the multi-scale alignment canvas color-coded by provenance (`GlobalFine`, `CladeLocalFine`, `LineagePrivate`), toggle column filters (`all` vs `global-core`), inspect per-column posteriors $P_{\text{core}}$, and browse the **Horizon Bubbles** inspector.
-5. **Stage 3 (`Dossier`):** Run the **Surgical Subsetter** directly in WASM (filter by component, clade node, taxon list, coordinate window, or `--scale global-core`) and download flat FASTA, `.hnex`, JSON ledger, or a standalone HTML report.
+5. **Stage 3 (`Dossier`):** Run the **Surgical Subsetter** directly in WASM (filter by component, clade node, taxon list, coordinate window, or `--scale global-core`) and **Scale-Aware Ancestral Sequences & Profiles** (click **▶ Reconstruct Ancestors (WASM)** to inspect internal-node MAP sequences, uncertain site posteriors, and Horizon Bubble ancestral profiles, and download `.anc.fa`, `.state.tsv`, or `.anc.json`), plus standalone HTML dossiers.
 
 ---
 
@@ -492,3 +517,4 @@ Everything in this tutorial runs natively inside your browser with zero installa
 | **Slice 1-based genomic coordinates** | `squint subset out.hdb --region SeqID:1-300 -o locus.fa` |
 | **Filter by explicit taxa list** | `squint subset out.hdb --taxa TaxonA,TaxonB,TaxonC -o sub.fa` |
 | **Convert losslessly between formats** | `squint convert out.hnex -o out.hdb` (or `-o out.fa`) |
+| **Reconstruct ancestors & bubble profiles** | `squint ancestors out.hdb -o out.anc.fa --profiles out.anc.tsv [--tree fixed.nwk]` |
