@@ -247,7 +247,7 @@ def main():
     ))
     axB2.text(
         2.2, 9.0,
-        r"$\mathbf{IRS1}$ bubble (aa 120–140): $\psi_{\mathrm{AA20}} = 0.80$ vs. $\psi_{\mathrm{NCPR}} = 0.008$",
+        r"$\mathbf{IRS1}$ bubble (aa 121–140): $\psi_{\mathrm{AA20}} = 0.80$ vs. $\psi_{\mathrm{NCPR}} = 0.008$",
         fontsize=7.3, color=INK, ha="left", va="top",
     )
     axB2.text(97.5, 9.0, "Net charge / aa", fontsize=6.7, fontweight="bold", color=SAGE, ha="right", va="top")
@@ -385,10 +385,10 @@ def main():
               fontsize=7.3, fontweight="bold", color=INK, ha="left", va="top")
 
     gallery = [
-        ("GJD2 (119–138)", r"215$\times$ Mam/Saur", "Gallus_gallus", "Chicken (S)", "Homo_sapiens", "Human (M)", "53% G near CaMKII site", INDIGO, INDIGO_BG),
-        ("BCL11B (569–587)", r"105$\times$ Plac/Non", "Monodelphis_domestica", "Opossum (Mar.)", "Homo_sapiens", "Human (Plac.)", "18-aa G/A/V regulatory insert", SAGE, SAGE_BG),
-        ("SMC5 (841–860)", r"296$\times$ Plac/Non", "Monodelphis_domestica", "Opossum (Mar.)", "Homo_sapiens", "Human (PDB 9LWL)", "19-aa cryo-EM resolved loop", PLUM, PLUM_BG),
-        ("CHRM4 (276–288)", r"16$\times$ Mam/Saur", "Gallus_gallus", "Chicken (S)", "Homo_sapiens", "Human (M)", r"11–12 aa polar $\to$ 58% Pro flip", TERRA, TERRA_BG),
+        ("GJD2 (120–138)", r"215$\times$ Mam/Saur", "Gallus_gallus", "Chicken (S)", "Homo_sapiens", "Human (M)", "53% G near CaMKII site", INDIGO, INDIGO_BG),
+        ("BCL11B (570–587)", r"105$\times$ Plac/Non", "Monodelphis_domestica", "Opossum (Mar.)", "Homo_sapiens", "Human (Plac.)", "18-aa G/A/V regulatory insert", SAGE, SAGE_BG),
+        ("SMC5 (842–860)", r"296$\times$ Plac/Non", "Monodelphis_domestica", "Opossum (Mar.)", "Homo_sapiens", "Human (PDB 9LWL)", "19-aa cryo-EM resolved loop", PLUM, PLUM_BG),
+        ("CHRM4 (277–288)", r"16$\times$ Mam/Saur", "Gallus_gallus", "Chicken (S)", "Homo_sapiens", "Human (M)", r"11–12 aa polar $\to$ 58% Pro flip", TERRA, TERRA_BG),
     ]
     yg = np.linspace(7.45, 1.35, len(gallery))
     for yi, (gname, lock_s, sp_anc, lbl_anc, sp_der, lbl_der, note, col, bgc) in zip(yg, gallery):
