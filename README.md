@@ -6,6 +6,8 @@ Conventional multiple sequence aligners (`MAFFT`, `MUSCLE`, `Clustal Omega`) for
 
 SQUINT replaces ad-hoc heuristic scores and empirical lookup matrices with exact Kraft-tight predictive coding over a 5-state finite-state pair transducer and multi-scale hierarchical profile provenance.
 
+> **New to SQUINT?** Read the **[Step-by-Step User Tutorial](TUTORIAL.md)** (DNA, Protein, Codon, Flat FASTA workflows, `CladeLocalFine` clade extraction, and `HorizonBubble` analysis), try the **[Interactive Web Tutorial](https://veg.github.io/squint/tutorial.html)**, or launch the zero-install **[Browser WebAssembly Workbench](https://veg.github.io/squint/)**.
+
 ---
 
 ## Core Design Principles
@@ -58,7 +60,7 @@ The compiled binary is at `./target/release/squint`.
 
 ### Synopsis
 ```text
-squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna] [-T threads] [--eval-ref]
+squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [-T threads] [--eval-ref]
 squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>
 squint subset  <in.hnex|in.hdb> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]
 squint inspect <in.hdb|in.hnex>
@@ -97,7 +99,7 @@ squint inspect <in.hdb|in.hnex>
 | Format | Flag / Extension | Purpose & Contents |
 | :--- | :--- | :--- |
 | **FASTA** | `-o out.fa` | Standard aligned FASTA per homology component. When $K > 1$ components are detected, sequence headers are tagged with `component=<id>`. |
-| **Hierarchical NEXUS** | `-o out.hnex` / `--hnex` | Human-readable extended NEXUS carrying full alignments alongside a `BEGIN SQUINT;` provenance block (guide tree merges, `GlobalFine`/`CladeLocalFine`/`LineagePrivate` column scales, repaired frameshifts, and `HorizonBubbleReport` metadata). |
+| **Hierarchical NEXUS** | `-o out.hnex` / `--hnex` | Human-readable extended NEXUS carrying full alignments alongside a `BEGIN HOMOLOGY;` provenance block (guide tree merges, `GlobalFine`/`CladeLocalFine`/`LineagePrivate` column scales, repaired frameshifts, and `HorizonBubbleReport` metadata). |
 | **Hierarchical SQLite Archive** | `-o out.hdb` / `--hdb` | Single-file indexed relational store enabling lossless round-trips (`convert`) and sub-60 ms indexed queries (`subset --region`, `--clade`, `--component`, `--taxa`, `--scale global-core`) without reparsing the full genome matrix. |
 | **JSON Provenance Ledger** | `-j ledger.json` | Complete serialized `CohortHomologyLedger` including per-component alignments, MDL compression totals ($L_0 \to L_{\text{prov}}$ in nats), frameshift events, and horizon bubble biophysics. |
 

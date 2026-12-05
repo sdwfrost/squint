@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SQUINT Tutorial // Multi-Scale Homology for DNA, Protein &amp; Codons</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg:            #F6F5F1;
+      --bg-card:       #FFFFFF;
+      --bg-subtle:     #EFECE6;
+      --bg-hover:      #E6E2DA;
+
+      --border:        #DFDCD4;
+      --border-subtle: #EAE7DF;
+      --border-strong: #9C9A94;
+
+      --ink:           #141413;
+      --ink-secondary: #4A4945;
+      --ink-muted:     #787670;
+
+      --orange:        #E04F16;
+      --orange-hover:  #C8430F;
+      --orange-soft:   rgba(224, 79, 22, 0.08);
+
+      --green:         #18794E;
+      --green-bg:      #E9F6EF;
+      --green-border:  #B4E2C9;
+
+      --blue:          #1D4ED8;
+      --blue-bg:       #EFF6FF;
+      --blue-border:   #BFDBFE;
+
+      --amber:         #B45309;
+      --amber-bg:      #FEF6E7;
+      --amber-border:  #F7D9A4;
+
+      --purple:        #6D28D9;
+      --purple-bg:     #F5F3FF;
+      --purple-border: #DDD6FE;
+
+      --red:           #B91C1C;
+      --red-bg:        #FEF2F2;
+      --red-border:    #FECACA;
+
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      --radius: 10px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14.5px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    code, pre, .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Sticky Topbar matching docs/index.html */
+    .topbar {
+      background: var(--bg-card);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      position: sticky;
+      top: 0;
+      z-index: 40;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+      text-decoration: none;
+      color: var(--ink);
+    }
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--orange);
+      display: inline-block;
+    }
+    .brand-sub {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      padding: 2px 8px;
+      background: var(--bg-subtle);
+      border-radius: 99px;
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--ink);
+      text-decoration: none;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .btn:hover { background: var(--bg-subtle); border-color: var(--border-strong); }
+    .btn-primary {
+      background: var(--orange);
+      border-color: var(--orange);
+      color: #FFF;
+    }
+    .btn-primary:hover { background: var(--orange-hover); border-color: var(--orange-hover); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    /* Layout */
+    .layout {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 28px 24px 72px;
+      display: grid;
+      grid-template-columns: 250px minmax(0, 1fr);
+      gap: 32px;
+      align-items: start;
+    }
+
+    /* Sidebar TOC */
+    .toc {
+      position: sticky;
+      top: 72px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+    .toc-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+      margin-bottom: 10px;
+    }
+    .toc a {
+      display: block;
+      padding: 6px 8px;
+      border-radius: 6px;
+      color: var(--ink-secondary);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.12s;
+    }
+    .toc a:hover { background: var(--bg-subtle); color: var(--ink); }
+    .toc a.sub {
+      padding-left: 20px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Content */
+    .hero {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 28px 30px;
+      margin-bottom: 24px;
+    }
+    .hero-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--orange);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin-bottom: 8px;
+    }
+    .hero h1 {
+      font-size: 28px;
+      line-height: 1.22;
+      letter-spacing: -0.025em;
+      margin-bottom: 12px;
+    }
+    .hero p {
+      color: var(--ink-secondary);
+      max-width: 78ch;
+      margin-bottom: 16px;
+    }
+    .hero-actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    section.card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 26px 30px;
+      margin-bottom: 22px;
+      scroll-margin-top: 72px;
+    }
+    h2 {
+      font-size: 20px;
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    h3 {
+      font-size: 16px;
+      letter-spacing: -0.01em;
+      margin: 22px 0 8px;
+      color: var(--ink);
+    }
+    p { margin-bottom: 12px; color: var(--ink-secondary); }
+    ul, ol { margin: 8px 0 14px 22px; color: var(--ink-secondary); }
+    li { margin-bottom: 5px; }
+    strong { color: var(--ink); }
+
+    p code, li code, td code {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-subtle);
+      padding: 1px 5px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    /* Scale Grid */
+    .scale-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin: 14px 0 6px;
+    }
+    .scale-tile {
+      border-radius: 9px;
+      padding: 14px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+    }
+    .scale-tile.green  { background: var(--green-bg);  border-color: var(--green-border); }
+    .scale-tile.blue   { background: var(--blue-bg);   border-color: var(--blue-border); }
+    .scale-tile.amber  { background: var(--amber-bg);  border-color: var(--amber-border); }
+    .scale-tile.purple { background: var(--purple-bg); border-color: var(--purple-border); }
+    .scale-tile.red    { background: var(--red-bg);    border-color: var(--red-border); }
+    .scale-badge {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      margin-bottom: 6px;
+      display: inline-block;
+    }
+    .scale-tile p { font-size: 13px; margin-bottom: 0; line-height: 1.5; }
+
+    /* Code Blocks with Copy button */
+    .code-wrap {
+      position: relative;
+      margin: 10px 0 16px;
+      border-radius: 9px;
+      border: 1px solid #2A2926;
+      background: #1C1B19;
+      color: #F4F2EC;
+      overflow: hidden;
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: #252420;
+      border-bottom: 1px solid #35332E;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #B9B5AC;
+    }
+    .copy-btn {
+      background: #35332E;
+      color: #F4F2EC;
+      border: 1px solid #4A4740;
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--orange); border-color: var(--orange); }
+    pre {
+      padding: 13px 15px;
+      overflow-x: auto;
+      font-size: 12.5px;
+      line-height: 1.55;
+      margin: 0;
+    }
+    .out-box {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--green);
+      border-radius: 7px;
+      padding: 10px 14px;
+      margin: -6px 0 16px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .callout {
+      background: var(--orange-soft);
+      border: 1px solid rgba(224, 79, 22, 0.25);
+      border-left: 3px solid var(--orange);
+      border-radius: 8px;
+      padding: 12px 15px;
+      margin: 12px 0 16px;
+      font-size: 13.5px;
+      color: var(--ink);
+    }
+
+    .preset-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin: 10px 0 14px;
+    }
+    .preset-meta { font-size: 13px; color: var(--ink-secondary); }
+    .preset-meta strong { color: var(--ink); }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; margin: 10px 0 16px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: top;
+    }
+    th {
+      background: var(--bg-subtle);
+      font-weight: 600;
+      color: var(--ink);
+      border-bottom: 1px solid var(--border);
+    }
+
+    @media (max-width: 920px) {
+      .layout { grid-template-columns: 1fr; padding: 18px 14px 48px; }
+      .toc { position: static; }
+      .hero, section.card { padding: 20px 18px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./index.html" title="Open SQUINT WebAssembly Workbench">
+      <span class="status-dot"></span>
+      <span>SQUINT</span>
+      <span class="brand-sub">Tutorial &amp; Recipes</span>
+    </a>
+    <div class="topbar-actions">
+      <a class="btn btn-sm" href="https://github.com/veg/squint/blob/main/TUTORIAL.md" target="_blank" rel="noopener">GitHub TUTORIAL.md ↗</a>
+      <a class="btn btn-sm" href="https://github.com/veg/squint" target="_blank" rel="noopener">Repository ↗</a>
+      <a class="btn btn-primary btn-sm" href="./index.html">⚡ Open Web Workbench →</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="toc" aria-label="Tutorial Navigation">
+      <div class="toc-title">On This Page</div>
+      <a href="#mental-model">1. The 2-Minute Mental Model</a>
+      <a href="#setup-formats">2. Setup &amp; Output Formats</a>
+      <a href="#flat-fasta">3. Replicating Flat MSA Tools</a>
+      <a href="#worked-modes">4. DNA, Protein &amp; Codon</a>
+      <a class="sub" href="#mode-codon">4.1 Codon &amp; Frameshifts</a>
+      <a class="sub" href="#mode-protein">4.2 Protein &amp; Phase Shifts</a>
+      <a class="sub" href="#mode-dna">4.3 DNA &amp; Genome Slices</a>
+      <a href="#clade-local">5. Clade-Restricted Regions</a>
+      <a href="#horizon-bubbles">6. Anchored Horizon Bubbles</a>
+      <a href="#workbench">7. Browser Workbench Guide</a>
+      <a href="#cheat-sheet">8. Command Cheat Sheet</a>
+    </aside>
+
+    <main>
+      <div class="hero">
+        <div class="hero-eyebrow">Scale-Quotiented Unaligned-Interval Network Transducer</div>
+        <h1>Practical Guide to SQUINT: DNA, Protein, Codons, Clade Blocks &amp; Bubbles</h1>
+        <p>
+          Use SQUINT as a zero-empirical-matrix drop-in replacement for <code>MAFFT</code>, <code>MUSCLE</code>, or <code>PRANK</code> when you want clean flat FASTA alignments — or unlock multi-scale archives (<code>.hnex</code> / <code>.hdb</code>) that keep decoy sequences separate, repair codon frameshifts, isolate clade-specific innovations (<code>CladeLocalFine</code>), and preserve unalignable loops intact as anchored <strong>Horizon Bubbles</strong>.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="./index.html?preset=cd2">⚡ Try CD2 Codon in Browser →</a>
+          <a class="btn" href="./index.html?preset=fus_live">Try Vertebrate FUS Protein →</a>
+          <a class="btn" href="./index.html?preset=lentivirus">Try HIV/SIV vpu–vpx DNA →</a>
+        </div>
+      </div>
+
+      <!-- SECTION 1 -->
+      <section class="card" id="mental-model">
+        <h2>1. The 2-Minute Mental Model</h2>
+        <p>
+          Standard aligners squeeze every sequence into a single $N \times L$ rectangle. When cohorts include non-homologous decoys, accessory genes in one clade, or rapidly evolving loops past the homology horizon, forced alignment invents false positional homologies. SQUINT labels every region by the evolutionary scale at which alignment actually compresses the data:
+        </p>
+        <div class="scale-grid">
+          <div class="scale-tile red">
+            <span class="scale-badge" style="color:var(--red);">Component (K &gt; 1)</span>
+            <p>Disconnected gene families or decoys ($\Delta L_{\text{KT}} \le 0$). Export separately with <code>subset --component</code>.</p>
+          </div>
+          <div class="scale-tile green">
+            <span class="scale-badge" style="color:var(--green);">GlobalFine</span>
+            <p>1-to-1 residue/codon core spanning the whole component. Ideal backbone for trees &amp; gene-wide $dN/dS$.</p>
+          </div>
+          <div class="scale-tile blue">
+            <span class="scale-badge" style="color:var(--blue);">CladeLocalFine</span>
+            <p>1-to-1 homology restricted to one clade (e.g. placental <code>TGFB2</code> exon or HIV-1 <code>vpu</code>). Extract with <code>--clade</code>.</p>
+          </div>
+          <div class="scale-tile purple">
+            <span class="scale-badge" style="color:var(--purple);">HorizonBubble</span>
+            <p>Divergent interval pinned between anchors where residue alignment stops, but biophysical grammar is scored &amp; preserved.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section class="card" id="setup-formats">
+        <h2>2. Setup &amp; Choosing Your Output Formats</h2>
+        <p>Build the native Rust CLI once from the repository root (requires Rust 1.75+ and system <code>libsqlite3</code>), or click any workbench button on this page to run in browser WebAssembly with no install:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>git clone https://github.com/veg/squint.git &amp;&amp; cd squint
+cargo build --release
+mkdir -p tutorial_runs</pre>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Format</th><th>Flag</th><th>Best For</th><th>Important Detail</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Flat FASTA</strong></td><td><code>-o aligned.fa</code></td><td>IQ-TREE, FastTree, RAxML, HyPhy, AliView</td><td>Standard <code>-</code> gaps. Multi-component outputs add <code>component=k</code> to headers.</td></tr>
+              <tr><td><strong>Hierarchical SQLite</strong></td><td><code>--hdb out.hdb</code></td><td>Large genomes, instant slicing, Python scripts</td><td>Indexed tables (<code>blocks</code>, <code>tree_nodes</code>, <code>horizon_bubbles</code>, <code>frameshifts</code>).</td></tr>
+              <tr><td><strong>Hierarchical NEXUS</strong></td><td><code>--hnex out.hnex</code></td><td>Archival storage &amp; Web Workbench import</td><td>Valid NEXUS (<code>.</code> outside clade vs <code>-</code> indel) + <code>BEGIN HOMOLOGY;</code> block.</td></tr>
+              <tr><td><strong>JSON Ledger</strong></td><td><code>-j ledger.json</code></td><td>Scripting MDL scores, bubbles &amp; posteriors</td><td>Full serialized <code>CohortHomologyLedger</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section class="card" id="flat-fasta">
+        <h2>3. Replicating Common MSA Tools (Flat Rectangular FASTA)</h2>
+        <p>Need a flat aligned FASTA like <code>MAFFT</code>, <code>MUSCLE</code>, or <code>MACSE</code>? Just specify <code>--mode</code> and <code>-o aligned.fa</code> (add <code>--hdb</code> so you can slice later in milliseconds):</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell • flat FASTA workflows</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre># Protein alignment (no BLOSUM/LG08 lookup matrices)
+./target/release/squint docs/examples/serine_protease_BB12043.faa --mode protein -o tutorial_runs/protease.fa
+
+# Nucleotide alignment
+./target/release/squint docs/examples/lentivirus_vpx_vpu.fa --mode dna -o tutorial_runs/lenti.fa
+
+# In-frame Codon alignment + SQLite archive
+./target/release/squint docs/examples/cd2_homolog.fa --mode codon -o tutorial_runs/cd2.fa --hdb tutorial_runs/cd2.hdb</pre>
+        </div>
+
+        <h3>Replacing heuristic alignment trimmers (<code>--scale global-core</code>)</h3>
+        <p>Instead of ad-hoc gap-percentage trimming before tree inference, keep strictly the columns with proven universal 1-to-1 homology:</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>./target/release/squint subset tutorial_runs/cd2.hdb --scale global-core -o tutorial_runs/cd2_core.fa</pre>
+        </div>
+        <div class="out-box">[squint subset] tutorial_runs/cd2.hdb -> tutorial_runs/cd2_core.fa (seqs=10, components=1, cols=179)</div>
+
+        <h3>Handling multi-family / decoy cohorts (<code>K &gt; 1</code>)</h3>
+        <p>On <code>mixed_negative_control.fa</code> (15 sequences from 5 families plus reversed ORFs), SQUINT refuses false merges (<code>components=7</code>). Extract any single component cleanly with <code>--component</code> before passing FASTA to downstream tools:</p>
+        <div class="preset-bar">
+          <div class="preset-meta"><strong>Cross-Kingdom Decoy Cohort:</strong> 5 families + 2 reversed ORFs &rarr; <code>K = 7</code> components, 0% false merges.</div>
+          <a class="btn btn-primary btn-sm" href="./index.html?preset=decoy">⚡ Run Decoy Test in Workbench →</a>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>./target/release/squint docs/examples/mixed_negative_control.fa --mode codon -o tutorial_runs/mixed.fa --hdb tutorial_runs/mixed.hdb
+./target/release/squint subset tutorial_runs/mixed.hdb --component 0 -o tutorial_runs/family0.fa</pre>
+        </div>
+        <div class="out-box">[squint] N=15 | mode=Codon | time=728.9 ms | L0=17812.0 nats -> L_prov=11063.9 nats (saved +6748.1 nats, 37.9%) | components=7
+[squint subset] tutorial_runs/mixed.hdb -> tutorial_runs/family0.fa (seqs=3, components=1, cols=293)</div>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section class="card" id="worked-modes">
+        <h2>4. Mode-by-Mode Walkthroughs on Real Data</h2>
+
+        <h3 id="mode-codon">4.1 Codon Data &amp; Automatic Frameshift Surgery</h3>
+        <div class="preset-bar">
+          <div class="preset-meta"><strong>Kringle 1krn + Frameshift:</strong> Coagulation factor XII (<code>fa12_human</code>) harbors an empirical +2 nt frameshift.</div>
+          <div>
+            <a class="btn btn-sm" href="./index.html?preset=cd2">CD2 Codon →</a>
+            <a class="btn btn-primary btn-sm" href="./index.html?preset=frameshift">⚡ Run Kringle Frameshift →</a>
+          </div>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>./target/release/squint docs/examples/kringle_frameshift.fa --mode codon -o tutorial_runs/kringle.fa --hdb tutorial_runs/kringle.hdb</pre>
+        </div>
+        <div class="out-box">[squint] N=5 | mode=Codon | time=21.9 ms | L0=1689.2 nats -> L_prov=1473.2 nats (saved +216.0 nats, 12.8%) | components=1
+  Component #0 (5 seqs): cols=107 [GlobalFine=85, CladeLocal=0, Private=22] | mean_P_core=0.9317 | horizons=2 | frameshifts=1
+    -> Repaired Frameshift in 'fa12_human': nt=105 (~codon 35), phase=+2, gain=+102.0 nats</div>
+        <p><code>tutorial_runs/kringle.fa</code> is exported frame-restored (107 in-frame codons), ready directly for <code>HyPhy FEL</code>/<code>MEME</code>/<code>BUSTED</code>.</p>
+
+        <h3 id="mode-protein">4.2 Protein Data &amp; Condensate Phase Transitions</h3>
+        <div class="preset-bar">
+          <div class="preset-meta"><strong>FUS Condensates &amp; GJD2 Connexin-36:</strong> Folded cores anchored while disordered regions &amp; phase shifts trigger Horizon Bubbles.</div>
+          <div>
+            <a class="btn btn-sm" href="./index.html?preset=fus_live">Vertebrate FUS →</a>
+            <a class="btn btn-primary btn-sm" href="./index.html?preset=gjd2_phase">⚡ Run GJD2 Phase Shift →</a>
+          </div>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>./target/release/squint docs/examples/fus_vertebrates_18.faa --mode protein -o tutorial_runs/fus.fa --hdb tutorial_runs/fus.hdb -j tutorial_runs/fus.json
+./target/release/squint docs/examples/tetrapod_gjd2_phase_transition.faa --mode protein --hdb tutorial_runs/gjd2.hdb</pre>
+        </div>
+        <div class="out-box"># GJD2 summary:
+[squint] N=18 | mode=Protein | time=130.7 ms | L0=17034.7 nats -> L_prov=1792.7 nats (saved +15242.0 nats, 89.5%) | components=1
+  Component #0 (18 seqs): cols=335 [GlobalFine=291, CladeLocal=44, Private=0] | mean_P_core=0.9973 | horizons=2 | frameshifts=0
+    -> Coarse Horizon Bubble (step #17): 10x8 clades, 4 vs 19 local cols | class=Special(GPC) | Macro-PRIME=-24.39 nats | dHydro=+0.76 | dCharge=+0.20</div>
+
+        <h3 id="mode-dna">4.3 DNA &amp; Coordinate-Indexed Genomic Slicing</h3>
+        <div class="preset-bar">
+          <div class="preset-meta"><strong>Primate Lentivirus (HIV-1 <code>vpu</code> vs HIV-2/SIV <code>vpx</code>):</strong> Zero cross-gene collision between accessory ORFs.</div>
+          <div>
+            <a class="btn btn-sm" href="./index.html?preset=lentivirus">⚡ Run 6-Taxon Locus →</a>
+            <a class="btn btn-primary btn-sm" href="./index.html?preset=lentivirus_atlas">Instant 22-Genome Atlas →</a>
+          </div>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>./target/release/squint docs/examples/lentivirus_vpx_vpu.fa --mode dna -o tutorial_runs/lenti.fa --hdb tutorial_runs/lenti.hdb
+./target/release/squint subset tutorial_runs/lenti.hdb --region AB253421.1_vpu_Human_immunodefici:1-300 -o tutorial_runs/lenti_vpu_1_300.fa</pre>
+        </div>
+        <div class="out-box">[squint] N=6 | mode=Dna | time=560.3 ms | L0=13728.4 nats -> L_prov=9611.8 nats (saved +4116.6 nats, 30.0%) | components=1
+  Component #0 (6 seqs): cols=3053 [GlobalFine=857, CladeLocal=1734, Private=462] | mean_P_core=0.8949 | horizons=18
+[squint subset] tutorial_runs/lenti.hdb -> tutorial_runs/lenti_vpu_1_300.fa (seqs=6, components=1, cols=453)</div>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section class="card" id="clade-local">
+        <h2>5. What to Do With Clade-Restricted Regions (<code>CladeLocalFine</code>)</h2>
+        <p>
+          When a domain or accessory gene exists only inside one clade (such as the 25-aa placental innovation in <code>TGFB2</code> or HIV-1 <code>vpu</code> vs. HIV-2 <code>vpx</code>), testing selection on an outgroup-padded alignment injects non-homologous gap columns. The clean workflow is: <strong>(1) identify the owning clade in <code>.hdb</code></strong>, then <strong>(2) subset to that clade</strong>.
+        </p>
+        <div class="preset-bar">
+          <div class="preset-meta"><strong>Tetrapod TGFB2 Pro-Domain:</strong> Placental clade <code>N12</code> carries a 25-aa <code>CladeLocalFine</code> block (<code>mean_P = 0.986</code>).</div>
+          <a class="btn btn-primary btn-sm" href="./index.html?preset=tgfb2_prodomain">⚡ Inspect TGFB2 in Workbench →</a>
+        </div>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell + python3 (stdlib sqlite3)</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>./target/release/squint docs/examples/tetrapod_tgfb2_prodomain.faa --mode protein --hdb tutorial_runs/tgfb2.hdb
+
+python3 - &lt;&lt;'PY'
+import sqlite3
+conn = sqlite3.connect("tutorial_runs/tgfb2.hdb")
+nodes = {r[0]: r for r in conn.execute(
+    "SELECT node_id, is_leaf, label, left_node_id, right_node_id FROM tree_nodes WHERE comp_id=0"
+)}
+def leaves(nid):
+    _, is_leaf, lbl, l, r = nodes[nid]
+    return [lbl] if is_leaf else leaves(l) + leaves(r)
+
+for bid, cs, cl, owner, pcsv in conn.execute(
+    "SELECT block_id, col_start, col_len, owner_node_id, fine_posteriors_csv "
+    "FROM blocks WHERE comp_id=0 AND scale='CladeLocalFine' AND col_len >= 5 ORDER BY col_start"
+):
+    p = [float(x) for x in pcsv.split(",") if x]
+    taxa = leaves(owner)
+    print(f"block={bid} cols={cs}..{cs+cl-1} len={cl} clade={nodes[owner][2]} ntax={len(taxa)} mean_P={sum(p)/len(p):.3f}")
+    print("  taxa:", ", ".join(taxa))
+PY</pre>
+        </div>
+        <div class="out-box">block=17 cols=178..202 len=25 clade=N12 ntax=8 mean_P=0.986
+  taxa: Mus_musculus__Rodentia, Bos_taurus__Ungulata, Pteropus_vampyrus__Chiroptera, Canis_lupus__Carnivora, Loxodonta_africana__Afrotheria, Equus_caballus__Perissodactyla, Tursiops_truncatus__Cetacea, Homo_sapiens__Primates</div>
+
+        <p>Now extract strictly the owning clade with <code>squint subset --clade</code> (empty outgroup columns drop automatically):</p>
+        <div class="code-wrap">
+          <div class="code-head"><span>shell</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre># 8 placental mammals (retains GlobalFine core + 25-aa placental block)
+./target/release/squint subset tutorial_runs/tgfb2.hdb --clade N12 -o tutorial_runs/tgfb2_placental.fa
+
+# Separate HIV-1 vpu (N3) and HIV-2/SIV vpx (N0) clades from lentivirus cohort
+./target/release/squint subset tutorial_runs/lenti.hdb --clade N3 -o tutorial_runs/lenti_vpu_clade.fa
+./target/release/squint subset tutorial_runs/lenti.hdb --clade N0 -o tutorial_runs/lenti_vpx_clade.fa</pre>
+        </div>
+        <div class="out-box">[squint subset] tutorial_runs/tgfb2.hdb -> tutorial_runs/tgfb2_placental.fa (seqs=8, components=1, cols=442)
+[squint subset] tutorial_runs/lenti.hdb -> tutorial_runs/lenti_vpu_clade.fa (seqs=4, components=1, cols=2037)
+[squint subset] tutorial_runs/lenti.hdb -> tutorial_runs/lenti_vpx_clade.fa (seqs=2, components=1, cols=1873)</div>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section class="card" id="horizon-bubbles">
+        <h2>6. What to Do With Anchored Horizon Bubbles (<code>HorizonBubbleReport</code>)</h2>
+        <p>
+          Inside a <strong>Horizon Bubble</strong>, 1-to-1 column correspondence has dissolved ($P_{\text{fine}} \le 0.50$), so SQUINT avoids hallucinating gaps and instead stores exact unaligned <code>local_seq_idx:start:len</code> intervals anchored inside the merge step (<code>token_step = 3</code> for codon, <code>1</code> for protein/DNA). Use Python's built-in <code>sqlite3</code> to extract intact bubble subsequences for composition, charge, disorder, glycosylation sequon, or protein language model analysis:
+        </p>
+        <div class="code-wrap">
+          <div class="code-head"><span>python3 • extract intact Horizon Bubbles to FASTA &amp; CSV</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+          <pre>python3 - &lt;&lt;'PY'
+import csv, sqlite3
+
+conn = sqlite3.connect("tutorial_runs/gjd2.hdb")
+step = 3 if dict(conn.execute("SELECT key, val FROM meta"))["mode"] == "codon" else 1
+seqs = {(c, i): (n, r) for c, i, n, r in conn.execute(
+    "SELECT comp_id, local_seq_idx, name, raw_seq FROM sequences"
+)}
+
+rows = []
+with open("tutorial_runs/gjd2_bubble0.fa", "w") as fa:
+    for cid, bidx, bcls, gain, liv, riv in conn.execute(
+        "SELECT comp_id, bubble_idx, dominant_biophys_class, macro_biophys_gain_nats, "
+        "left_intervals_str, right_intervals_str FROM horizon_bubbles WHERE comp_id=0 AND bubble_idx=0"
+    ):
+        for side, ivs in [("left", liv), ("right", riv)]:
+            for tok in (x for x in ivs.split(",") if x):
+                loc, st, ln = (int(v) for v in tok.split(":"))
+                name, raw = seqs[(cid, loc)]
+                sub = raw[st * step : (st + ln) * step]
+                fa.write(f"&gt;{name}|bubble={bidx}|side={side}|pos={st+1}..{st+ln}|class={bcls}\n{sub}\n")
+                gpc = sum(c in "GPC" for c in sub) / max(1, len(sub))
+                chg = sum(c in "KR" for c in sub) - sum(c in "DE" for c in sub)
+                rows.append((side, name, len(sub) // step, round(gpc, 3), chg, bcls, round(gain, 2)))
+
+with open("tutorial_runs/gjd2_bubbles.csv", "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["side", "taxon", "token_len", "gpc_frac", "net_charge", "dom_class", "macro_prime_nats"])
+    w.writerows(rows)
+
+for r in rows[:2] + rows[10:12]:
+    print(r)
+PY</pre>
+        </div>
+        <div class="out-box">('left', 'Gallus_gallus__Aves', 4, 0.0, -1, 'Special(GPC)', -24.39)
+('left', 'Struthio_camelus__Aves', 4, 0.0, -1, 'Special(GPC)', -24.39)
+('right', 'Homo_sapiens__Primates', 19, 0.737, -1, 'Special(GPC)', -24.39)
+('right', 'Mus_musculus__Rodentia', 19, 0.632, -1, 'Special(GPC)', -24.39)</div>
+        <div class="callout">
+          <strong>JSON Option:</strong> Passing <code>-j ledger.json</code> stores the exact same intervals in <code>components[c]["horizon_bubbles"]</code> alongside <code>unaligned_seqs</code> — useful in notebooks or JavaScript/R pipelines without SQLite.
+        </div>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section class="card" id="workbench">
+        <h2>7. Using the Browser WebAssembly Workbench</h2>
+        <p>Every workflow in this tutorial is also interactive at <a href="./index.html"><code>https://veg.github.io/squint/</code></a> — all alignment computation runs client-side inside a dedicated Web Worker:</p>
+        <ol>
+          <li><strong>Start:</strong> Choose a curated preset (or upload FASTA/NEXUS/PHYLIP/<code>.hnex</code>, paste sequences, or stream directly from NCBI/ENA/GitHub).</li>
+          <li><strong>Stage 0 (QA):</strong> Audit sequence lengths, frames, reverse strands, and the Fixed-Share $M_0$ complexity baseline.</li>
+          <li><strong>Stage 1 (Components):</strong> Examine disconnected components ($K \ge 1$), MDL gains, repaired frameshifts, and clickable guide-tree clades.</li>
+          <li><strong>Stage 2 (Alignment):</strong> Pan the color-coded matrix (<code>GlobalFine</code>, <code>CladeLocalFine</code>, <code>LineagePrivate</code>), toggle universal-core filtering, and inspect every Horizon Bubble interval.</li>
+          <li><strong>Stage 3 (Dossier):</strong> Run the in-browser <strong>Surgical Subsetter</strong> by component, clade node, taxon list, or coordinate window and export flat FASTA, <code>.hnex</code>, JSON, or standalone HTML dossiers.</li>
+        </ol>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section class="card" id="cheat-sheet">
+        <h2>8. Command Cheat Sheet</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Goal</th><th>Command</th></tr></thead>
+            <tbody>
+              <tr><td>Flat aligned FASTA (Drop-in MSA)</td><td><code>squint in.fa --mode codon|protein|dna|auto -o out.fa</code></td></tr>
+              <tr><td>Align + indexed archive + JSON</td><td><code>squint in.fa --mode codon -o out.fa --hdb out.hdb --hnex out.hnex -j out.json</code></td></tr>
+              <tr><td>Inspect components, clades &amp; bubbles</td><td><code>squint inspect out.hdb</code></td></tr>
+              <tr><td>Extract universal gap-clean core</td><td><code>squint subset out.hdb --scale global-core -o core.fa</code></td></tr>
+              <tr><td>Isolate one component ($K&gt;1$)</td><td><code>squint subset out.hdb --component 0 -o comp0.fa</code></td></tr>
+              <tr><td>Extract clade-restricted block + clade</td><td><code>squint subset out.hdb --clade N12 -o clade.fa</code></td></tr>
+              <tr><td>Slice 1-based genomic region</td><td><code>squint subset out.hdb --region SeqID:1-300 -o region.fa</code></td></tr>
+              <tr><td>Lossless format conversion</td><td><code>squint convert out.hnex -o out.hdb</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    function copyCode(btn) {
+      const pre = btn.closest('.code-wrap')?.querySelector('pre');
+      if (!pre) return;
+      navigator.clipboard.writeText(pre.textContent).then(() => {
+        const prev = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = prev; }, 1400);
+      });
+    }
+  </script>
+</body>
+</html>

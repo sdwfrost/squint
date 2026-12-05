@@ -1395,6 +1395,7 @@
       <button class="btn btn-sm" onclick="document.getElementById('fileInput').click()" title="Upload unaligned/aligned FASTA, PHYLIP, NEXUS, .hnex archive, or JSON ledger">Upload</button>
       <button class="btn btn-sm" onclick="openPasteModal()" title="Paste sequences or NEXUS / .hnex text">Paste</button>
       <button class="btn btn-sm" onclick="openStreamModal()" title="Stream sequences from NCBI Entrez, ENA, or GitHub URL">🌐 Fetch</button>
+      <a class="btn btn-sm" href="./tutorial.html" style="text-decoration:none;" title="Step-by-step SQUINT Tutorial for DNA, Protein, Codon, Flat FASTA, Clade Blocks &amp; Bubbles">📖 Tutorial</a>
       <button id="btnTopWalkthrough" class="btn btn-sm" onclick="toggleWalkthroughTour()" title="Interactive Guided Walkthrough">🎓 Tour</button>
       <button class="btn btn-sm" onclick="openHelpDrawer()" title="How SQUINT Works, Kraft-Tight MDL Math &amp; FAQ">? Guide</button>
     </div>
@@ -5558,7 +5559,14 @@
     attachTreeCanvasListeners();
     attachStage2CanvasListeners();
     updateStepperAndFooterStates();
-    spawnWorker();
+    spawnWorker().then(() => {
+      const params = new URLSearchParams(window.location.search);
+      const preset = params.get('preset');
+      const stepOnly = params.get('step') === '1';
+      if (preset && CURATED_COHORTS.some(c => c.id === preset)) {
+        launchExampleCohort(preset, !stepOnly);
+      }
+    });
   </script>
 </body>
 </html>
