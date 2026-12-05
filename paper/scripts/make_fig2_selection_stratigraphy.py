@@ -228,7 +228,7 @@ def make_main_fig2(full, pd_json, md_json, audit, seq_rows):
     axA.set_ylim(0.25, 50.0)
     axA.set_yticks([0.5, 1.0, 2.0, 4.0, 10.0, 40.0])
     axA.set_yticklabels([r"0.5$\times$", r"1$\times$", r"2$\times$", r"4$\times$", r"10$\times$", r"$\geq 40\times$"])
-    xtick_lbls = [f"{short}\n(n={by_st[k]['n_pairs']})" for k, short, _ in strata_order]
+    xtick_lbls = [f"{short}\n(n={by_st[k]['n_strict_paired']})" for k, short, _ in strata_order]
     axA.set_xticks(fold_xs)
     axA.set_xticklabels(xtick_lbls, fontsize=7.5, color=INK)
     axA.set_ylabel(r"Relative selective acceleration ($\omega_{\mathrm{clade}} / \omega_{\mathrm{core}}$)", fontsize=8.8, color=INK, labelpad=4)

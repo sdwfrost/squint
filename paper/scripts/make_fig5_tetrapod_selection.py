@@ -86,6 +86,8 @@ def main():
     sv = json.loads((PSI_DIR / "exp3_viral_psi_summary.json").read_text())
     ex = json.loads((PSI_DIR / "fig5_flagship_excerpts.json").read_text())
     hs = json.loads((TET_DIR / "tetrapod_headline_scatters.json").read_text())
+    aud_a = json.loads((TET_DIR / "audit_a_gene_clustered_rgc3.json").read_text())
+    aud_b = json.loads((PSI_DIR / "audit_b_nonstationary_ou2.json").read_text())
     d_psi = np.load(PSI_DIR / "exp3_psi_plotdata.npz")
     d_tet = np.load(TET_DIR / "tetrapod_discovery_plotdata.npz")
 
@@ -314,65 +316,69 @@ def main():
         ax_s.set_xlabel(xl, fontsize=6.7, color=SUBINK, labelpad=2)
         ax_s.set_ylabel(yl, fontsize=6.7, color=SUBINK, labelpad=2)
 
-    # Bottom strip: GC3-controlled mean contrast correlation across 112,726 pairs (positive finding only)
+    # Bottom strip: GC3-controlled mean contrast correlation with 1,000-rep gene-clustered 95% CI
     axC2 = fig.add_axes([0.115, 0.058, 0.355, 0.145])
     trait_order = ["log_len", "special", "polar", "hydro", "fcr", "arom", "ncpr"]
     trait_labels = {
         "log_len": "Length", "special": "Gly / Pro / Cys", "polar": "Polar",
         "hydro": "Hydrophobicity", "fcr": "Charge fraction", "arom": "Aromatic", "ncpr": "Net charge",
     }
-    gc3_means = {
-        "log_len": ( 0.0231, "1.5e-19"), "special": ( 0.0127, "3.3e-50"), "polar": ( 0.0089, "1.3e-25"),
-        "hydro":   ( 0.0036, "3.2e-05"), "fcr":     ( 0.0034, "6.6e-04"), "arom":  ( 0.0020, "NS"),
-        "ncpr":    (-0.0047, "1.2e-06"),
-    }
     yc = np.arange(len(trait_order))[::-1]
     axC2.axvline(0.0, color=SUBINK, lw=0.85, zorder=1)
     for yi, tr in zip(yc, trait_order):
-        r_ctl, p_str = gc3_means[tr]
+        tr_d = aud_a["traits"][tr]
+        r_ctl = float(tr_d["mean_r_gc3"])
+        ci_lo, ci_hi = tr_d["boot1000_pair_weighted"]["ci_95"]
+        p_wald = float(tr_d["boot1000_pair_weighted"]["p_cluster_wald"])
         r_cross = float(np.mean(d_tet[f"cross_r_{tr}"]))
-        col = TERRA if r_ctl < 0 else (MUTED if p_str == "NS" else SAGE)
-        axC2.plot([0.0, r_ctl], [yi, yi], color=col, lw=2.2, zorder=2)
-        axC2.scatter([r_ctl], [yi], s=34, color=col, edgecolor=INK, lw=0.45, zorder=4)
-        axC2.scatter([r_cross], [yi], s=18, marker="D", facecolor="white", edgecolor=MUTED, lw=0.8, zorder=3)
+        is_ns = (ci_lo <= 0.0 <= ci_hi) or (p_wald > 0.05)
+        col = TERRA if r_ctl < 0 else (MUTED if is_ns else SAGE)
+        axC2.plot([0.0, r_ctl], [yi, yi], color=col, lw=1.6, alpha=0.55, zorder=2)
+        axC2.plot([ci_lo, ci_hi], [yi, yi], color=col, lw=2.6, solid_capstyle="round", zorder=3)
+        axC2.scatter([r_ctl], [yi], s=32, color=col, edgecolor=INK, lw=0.45, zorder=4)
+        axC2.scatter([r_cross], [yi], s=17, marker="D", facecolor="white", edgecolor=MUTED, lw=0.8, zorder=3.5)
         if r_ctl < 0:
-            axC2.text(r_ctl - 0.001, yi, f"{r_ctl:+.4f} (sole neg., p={p_str})", ha="right", va="center",
-                      fontsize=6.3, fontweight="bold", color=TERRA)
+            axC2.text(ci_lo - 0.0010, yi, rf"{r_ctl:+.4f} (sole neg., $p_{{\mathrm{{cl}}}}=3.8\times 10^{{-6}}$)",
+                      ha="right", va="center", fontsize=6.0, fontweight="bold", color=TERRA)
+        elif is_ns:
+            axC2.text(ci_hi + 0.0010, yi, f"{r_ctl:+.4f} (NS)", ha="left", va="center", fontsize=6.1, color=SUBINK)
         else:
-            axC2.text(r_ctl + 0.001, yi, f"{r_ctl:+.4f}" if p_str != "NS" else "+0.0020 (NS)", ha="left", va="center",
-                      fontsize=6.3, color=INK if p_str != "NS" else SUBINK, fontweight="bold" if tr == "log_len" else "normal")
+            axC2.text(ci_hi + 0.0010, yi, f"{r_ctl:+.4f}", ha="left", va="center",
+                      fontsize=6.2, color=INK, fontweight="bold" if tr == "log_len" else "normal")
     axC2.set_yticks(yc)
     axC2.set_yticklabels([trait_labels[t] for t in trait_order], fontsize=6.9, color=INK)
-    axC2.set_xlim(-0.032, 0.032)
+    axC2.set_xlim(-0.038, 0.038)
     axC2.spines["left"].set_visible(False)
     axC2.tick_params(axis="y", length=0)
-    axC2.set_xlabel(r"Mean $\mathrm{GC}_3$-controlled intra-protein PIC correlation (112,726 pairs; $\diamond$ cross-null)", fontsize=7.0, color=SUBINK, labelpad=2)
+    axC2.set_xlabel(r"Mean $\mathrm{GC}_3$-controlled intra-protein PIC (95% gene-cluster CI; 1,236 genes)", fontsize=6.8, color=SUBINK, labelpad=2)
 
     # =========================================================================
     # PANEL D (Bottom-Right): OU2 Clade-Split Regime Switches + 4-Gene Sequence Gallery
     # =========================================================================
     panel_title(fig, 0.515, 0.482, "D", "Clade-locked evolutionary regime switches across vertebrates")
 
-    # Top compact sub-axis: Clade-split OU2 vs Neutral codon null
+    # Top compact sub-axis: Bubbles vs Empirical Universal Cores vs Non-Stationary 4D Neutral
     axD1 = fig.add_axes([0.615, 0.305, 0.365, 0.128])
     ou_trs = [("fcr", "Charge fraction"), ("ncpr", "Net charge"), ("hydro", "Hydrophobicity"), ("special", "Gly / Pro / Cys")]
     yd = np.arange(len(ou_trs))[::-1]
     for yi, (tr, lbl) in zip(yd, ou_trs):
         b2 = 100.0 * s["ou_models"]["bubbles"][tr]["frac_ou2_gt_ou1_10"]
-        n2 = 100.0 * s["ou_models"]["neutral_codon_null"][tr]["frac_ou2_gt_ou1_10"]
-        ratio = b2 / max(n2, 0.1)
-        axD1.barh(yi + 0.17, b2, height=0.30, color=TERRA, alpha=0.88, label="Vertebrate bubbles" if yi == 3 else None, zorder=3)
-        axD1.barh(yi - 0.17, n2, height=0.30, color="#CBD5E1", alpha=0.95, label="4D neutral null" if yi == 3 else None, zorder=3)
-        axD1.text(b2 + 0.45, yi + 0.03, rf"{b2:.1f}% vs {n2:.1f}% ($\mathbf{{{ratio:.1f}\times}}$)",
-                  va="center", ha="left", fontsize=6.6, color=TERRA, fontweight="bold")
+        c2 = 100.0 * s["ou_models"]["type1_ctrl"][tr]["frac_ou2_gt_ou1_10"]
+        n2 = 100.0 * aud_b["models"]["NS_3Reg_emp"][tr]["frac_ou2_ge10"]
+        ratio_c = b2 / max(c2, 0.1)
+        axD1.barh(yi + 0.24, b2, height=0.22, color=TERRA, alpha=0.90, label="Bubbles" if yi == 3 else None, zorder=3)
+        axD1.barh(yi,        c2, height=0.22, color=INDIGO, alpha=0.80, label="Universal cores" if yi == 3 else None, zorder=3)
+        axD1.barh(yi - 0.24, n2, height=0.22, color="#CBD5E1", alpha=0.95, label="Non-stat. 4D null" if yi == 3 else None, zorder=3)
+        axD1.text(b2 + 0.45, yi + 0.04, rf"{b2:.1f}% vs {c2:.1f}% core ($\mathbf{{{ratio_c:.2f}\times}}$; 4D: {n2:.1f}%)",
+                  va="center", ha="left", fontsize=6.1, color=INK, fontweight="bold")
     axD1.set_yticks(yd)
     axD1.set_yticklabels([x[1] for x in ou_trs], fontsize=7.0, color=INK)
-    axD1.set_xlim(0, 26.5)
-    axD1.set_ylim(-0.5, len(ou_trs) - 0.4)
+    axD1.set_xlim(0, 32.0)
+    axD1.set_ylim(-0.55, len(ou_trs) - 0.35)
     axD1.spines["left"].set_visible(False)
     axD1.tick_params(axis="y", length=0)
-    axD1.set_xlabel(r"Loci passing clade-split OU2 switch test ($\Delta\mathrm{AIC}_c \geq 10$; all $p < 10^{-54}$)", fontsize=7.2, color=SUBINK, labelpad=2)
-    axD1.legend(frameon=False, fontsize=6.4, loc="lower right", handletextpad=0.3)
+    axD1.set_xlabel(r"Loci passing clade-split OU2 test ($\Delta\mathrm{AIC}_c \geq 10$)", fontsize=7.0, color=SUBINK, labelpad=2)
+    axD1.legend(frameon=False, fontsize=6.0, loc="upper right", bbox_to_anchor=(1.01, 1.18), ncol=3, columnspacing=0.7, handletextpad=0.3)
 
     # Bottom Panel D: 4-Gene Authentic Sequence Switch Gallery (GJD2, BCL11B, SMC5, CHRM4)
     axD2 = fig.add_axes([0.525, 0.048, 0.460, 0.215])
