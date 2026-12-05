@@ -62,6 +62,8 @@ pub struct SparseHomologyEdge {
     pub posterior: f64,
     #[serde(default)]
     pub cond_posterior: f64,
+    #[serde(default)]
+    pub cod_posterior: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,7 +93,7 @@ pub struct PairHomologyResult {
 /// over deeper loop/domain turnover time `t + \Delta t_bubble`.
 pub fn coarse_regime_for(mode: SeqMode, reg: TransducerRegime) -> TransducerRegime {
     match mode {
-        SeqMode::Protein | SeqMode::Dna => TransducerRegime {
+        SeqMode::Protein | SeqMode::Dna | SeqMode::Hybrid => TransducerRegime {
             t_primary: (reg.t_primary + 0.85).min(2.50),
             t_syn: (reg.t_syn + 0.85).min(2.50),
         },
@@ -176,7 +178,7 @@ pub struct TransducerRegime {
 
 pub fn candidate_regimes(mode: SeqMode) -> Vec<TransducerRegime> {
     match mode {
-        SeqMode::Protein | SeqMode::Dna => {
+        SeqMode::Protein | SeqMode::Dna | SeqMode::Hybrid => {
             let ts = [0.005, 0.02, 0.06, 0.15, 0.32, 0.65, 1.20, 2.00];
             ts.iter()
                 .map(|&t| TransducerRegime {
@@ -224,7 +226,9 @@ pub fn build_copula_ratio_matrix(
     let k = univ_pi.len();
     let p_mat: Vec<f64> = match mode {
         SeqMode::Protein => build_mechanistic_aa_matrix(reg.t_primary, univ_pi).to_vec(),
-        SeqMode::Dna => build_purine_pyrimidine_nt_matrix(reg.t_primary, univ_pi).to_vec(),
+        SeqMode::Dna | SeqMode::Hybrid => {
+            build_purine_pyrimidine_nt_matrix(reg.t_primary, univ_pi).to_vec()
+        }
         SeqMode::Codon => {
             build_telescoping_codon_matrix(reg.t_primary, reg.t_syn, univ_pi, gc)
         }
@@ -2540,6 +2544,7 @@ pub fn get_global_regime_tables(mode: SeqMode, gc: &GeneticCode) -> Arc<GlobalRe
             SeqMode::Codon => 0u8,
             SeqMode::Protein => 1u8,
             SeqMode::Dna => 2u8,
+            SeqMode::Hybrid => 3u8,
         },
         gc.mito_tga_trp,
     );
@@ -2617,6 +2622,7 @@ fn extract_filtered_seeds(
     seq: &EncodedSeq,
     aa_proj: &[u8],
     prof: &SingleSeqNullProfile,
+    gc: &GeneticCode,
 ) -> Vec<(u32, u32, u8, f32)> {
     let l = seq.len();
     let mut raw: Vec<(u32, u32, u8, f32)> = Vec::new();
@@ -2676,9 +2682,9 @@ fn extract_filtered_seeds(
                 }
             }
         }
-        SeqMode::Dna => {
+        SeqMode::Dna | SeqMode::Hybrid => {
             if l >= 9 {
-                raw.reserve(2 * l);
+                raw.reserve(if seq.mode == SeqMode::Hybrid { 4 * l } else { 2 * l });
                 for p in 0..=(l - 9) {
                     let mut is_rep = false;
                     for off in 0..9 {
@@ -2718,6 +2724,70 @@ fn extract_filtered_seeds(
                     raw.push(((1u32 << 28) | k_bits, p as u32, 13, 2.8));
                 }
             }
+            // In Hybrid mode, ALSO add 3-frame translated amino-acid seeds (exact 4-AA = 12 nt
+            // and reduced-10 5-of-6 AA = 18 nt) so short or wobble-saturated exons anchor cleanly!
+            if seq.mode == SeqMode::Hybrid && l >= 12 {
+                let mut tri_aa = vec![255u8; l];
+                for p in 0..=(l - 3) {
+                    let a0 = aa_proj[p];
+                    let a1 = aa_proj[p + 1];
+                    let a2 = aa_proj[p + 2];
+                    if a0 < 4
+                        && a1 < 4
+                        && a2 < 4
+                        && rep[p] <= 0.55
+                        && rep[p + 1] <= 0.55
+                        && rep[p + 2] <= 0.55
+                    {
+                        let sm = gc.resolve_masks_to_sense_mask(1u8 << a0, 1u8 << a1, 1u8 << a2);
+                        if sm != 0 {
+                            let s = sm.trailing_zeros() as usize;
+                            tri_aa[p] = gc.sense_to_aa[s];
+                        }
+                    }
+                }
+                // Exact 4-AA seeds (12 nt) across all 3 reading frames
+                for p in 0..=(l - 12) {
+                    let a0 = tri_aa[p];
+                    let a1 = tri_aa[p + 3];
+                    let a2 = tri_aa[p + 6];
+                    let a3 = tri_aa[p + 9];
+                    if a0 < 20 && a1 < 20 && a2 < 20 && a3 < 20 {
+                        let key = (2u32 << 28)
+                            | ((a0 as u32) << 15)
+                            | ((a1 as u32) << 10)
+                            | ((a2 as u32) << 5)
+                            | (a3 as u32);
+                        raw.push((key, p as u32, 12, 5.0));
+                    }
+                }
+                // Spaced 5-of-6 reduced-10 AA seeds (18 nt, pattern 111011) across all 3 frames
+                if l >= 18 {
+                    for p in 0..=(l - 18) {
+                        let a0 = tri_aa[p];
+                        let a1 = tri_aa[p + 3];
+                        let a2 = tri_aa[p + 6];
+                        let a4 = tri_aa[p + 12];
+                        let a5 = tri_aa[p + 15];
+                        // Also forbid stop codon in skipped codon 3 so random intronic ORFs don't bridge stops
+                        if a0 < 20 && a1 < 20 && a2 < 20 && tri_aa[p + 9] < 20 && a4 < 20 && a5 < 20
+                        {
+                            let g0 = AA_REDUCED_10[a0 as usize] as u32;
+                            let g1 = AA_REDUCED_10[a1 as usize] as u32;
+                            let g2 = AA_REDUCED_10[a2 as usize] as u32;
+                            let g3 = AA_REDUCED_10[a4 as usize] as u32;
+                            let g4 = AA_REDUCED_10[a5 as usize] as u32;
+                            let key = (3u32 << 28)
+                                | (g0 << 16)
+                                | (g1 << 12)
+                                | (g2 << 8)
+                                | (g3 << 4)
+                                | g4;
+                            raw.push((key, p as u32, 18, 3.6));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2753,7 +2823,7 @@ impl PreparedSeq {
         let qx = quantize_repeats(&prof.ref_repeat_weight);
         let qy = quantize_repeats(&prof.site_repeat_weight);
         let aa_proj = seq.sym_proj.clone();
-        let seeds = extract_filtered_seeds(&seq, &aa_proj, &prof);
+        let seeds = extract_filtered_seeds(&seq, &aa_proj, &prof, gc);
         let n_reg = candidate_regimes(seq.mode).len();
         let mut local_coarse_locks = Vec::with_capacity(n_reg);
         let mut inv_z_q0_locks = Vec::with_capacity(n_reg);
@@ -3153,7 +3223,7 @@ pub fn build_anchor_corridor(
     }
 
     let area = lx.saturating_mul(ly);
-    let min_chain_score = if px.seq.mode == SeqMode::Dna && area > 4_000_000 {
+    let min_chain_score = if px.seq.mode.is_dna_alphabet() && area > 4_000_000 {
         14.0 + 3.5 * ((area as f64) / 1_000_000.0).ln()
     } else {
         14.0
@@ -3197,7 +3267,7 @@ pub fn build_anchor_corridor(
 
     // Estimate empirical AA and synonymous divergence across anchors and short ungapped bridges
     let mode = px.seq.mode;
-    let k_lim: u8 = if mode == SeqMode::Dna { 4 } else { 20 };
+    let k_lim: u8 = if mode.is_dna_alphabet() { 4 } else { 20 };
     let mut aa_tot = 0usize;
     let mut aa_mm = 0usize;
     let mut aa_id_cod = 0usize;
@@ -3274,6 +3344,16 @@ pub fn build_anchor_corridor(
         for i in 0..=(i0 + 1).min(lx) {
             mark_row(i, 0, hi0);
         }
+    } else if mode == SeqMode::Hybrid {
+        // Piecewise-linear ray from (0,0) -> (i0,j0) with generous exon-search band
+        let w_flank = (W + 320) as isize;
+        mark_row(0, 0, (W + 320).min(ly));
+        for i in 0..=(i0 + 1).min(lx) {
+            let center = (i * j0 / i0.max(1)) as isize;
+            let lo = (center - w_flank).max(0) as usize;
+            let hi = (center + w_flank).clamp(0, ly as isize) as usize;
+            mark_row(i, lo, hi);
+        }
     } else {
         let diag0 = (j0 as isize) - (i0 as isize);
         let w_flank = (W + 64) as isize;
@@ -3287,13 +3367,15 @@ pub fn build_anchor_corridor(
     }
 
     // Inter-anchor gaps
+    let rect_area_cap = if mode == SeqMode::Hybrid { 640_000 } else { 1_440_000 };
+    let hybrid_gap_w = if mode == SeqMode::Hybrid { (W + 256) as isize } else { (W + 96) as isize };
     for r in 0..(anchors.len() - 1) {
         let (ia, ja) = anchors[r];
         let (ib, jb) = anchors[r + 1];
         let di = ib - ia;
         let dj = jb - ja;
         if ((di <= 220 || dj <= 220) && di.max(dj) <= 1_800)
-            || (di.max(dj) <= 1_800 && di.saturating_mul(dj) <= 1_440_000)
+            || (di.max(dj) <= 1_800 && di.saturating_mul(dj) <= rect_area_cap)
         {
             let lo = ja.saturating_sub(W);
             let hi = (jb + 1 + W).min(ly);
@@ -3301,7 +3383,7 @@ pub fn build_anchor_corridor(
                 mark_row(i, lo, hi);
             }
         } else {
-            let w_gap = (W + 96) as isize;
+            let w_gap = hybrid_gap_w;
             for i in ia..=(ib + 1).min(lx) {
                 let num = (i - ia) * dj;
                 let center = (ja + num / di.max(1)) as isize;
@@ -5174,7 +5256,7 @@ fn analyze_coarse_bubble_biophysics(
         return (None, None, None, None);
     }
 
-    if seq_x.mode == SeqMode::Dna {
+    if seq_x.mode.is_dna_alphabet() {
         let mut counts_x = [0usize; 4];
         let mut counts_y = [0usize; 4];
         for i in range_x.0..range_x.1 {
@@ -5477,6 +5559,10 @@ pub fn populate_pair_posteriors_prepared(
     gc: &GeneticCode,
     tables: &GlobalRegimeTables,
 ) {
+    if px.seq.mode == SeqMode::Hybrid {
+        crate::hybrid::populate_hybrid_pair_posteriors_prepared(res, state, px, py, gc);
+        return;
+    }
     let lx = px.seq.len();
     let ly = py.seq.len();
     if lx == 0 || ly == 0 || state.active_regimes.is_empty() {
@@ -5585,6 +5671,7 @@ pub fn populate_pair_posteriors_prepared(
                     idx_y: j,
                     posterior: p,
                     cond_posterior: raw_p,
+                    cod_posterior: 0.0,
                 });
             }
         }
@@ -5618,6 +5705,16 @@ pub fn evaluate_pair_homology_prepared(
 ) -> (PairHomologyResult, Option<PairForwardState>) {
     assert_eq!(px.seq.mode, py.seq.mode);
     let mode = px.seq.mode;
+    if mode == SeqMode::Hybrid {
+        return crate::hybrid::evaluate_hybrid_pair_homology_prepared(
+            px,
+            py,
+            gc,
+            compute_posteriors,
+            frameshifts,
+            fs_extra_nats,
+        );
+    }
     let lx = px.seq.len();
     let ly = py.seq.len();
 

@@ -1,4 +1,5 @@
 pub mod alphabet;
+pub mod hybrid;
 pub mod mdl;
 pub mod models;
 pub mod multiseq;
@@ -233,8 +234,9 @@ fn parse_mode_str(mode_str: &str) -> Result<Option<alphabet::SeqMode>, String> {
         "codon" => Ok(Some(alphabet::SeqMode::Codon)),
         "protein" | "aa" => Ok(Some(alphabet::SeqMode::Protein)),
         "dna" | "nt" => Ok(Some(alphabet::SeqMode::Dna)),
+        "hybrid" | "exon-intron" | "codon+dna" => Ok(Some(alphabet::SeqMode::Hybrid)),
         other => Err(format!(
-            "Unknown sequence mode '{}'. Expected auto|codon|protein|dna.",
+            "Unknown sequence mode '{}'. Expected auto|codon|protein|dna|hybrid.",
             other
         )),
     }
@@ -1930,6 +1932,7 @@ mod tests {
                 num_present: occ,
                 mean_fine_posterior: p_f,
                 coarse_bubble_posterior: p_b,
+                coding_posterior: 0.0,
             });
         }
 
@@ -2639,7 +2642,7 @@ mod tests {
             (SeqMode::Codon, 160usize, 150usize, 7usize, 0.8f64, 35usize),
         ] {
             let (raw_x_bytes, raw_y_bytes) = match mode {
-                SeqMode::Dna => {
+                SeqMode::Dna | SeqMode::Hybrid => {
                     let x: Vec<u8> = (0..len_x)
                         .map(|_| nt_chars[(next_u64() >> 32) as usize % 4])
                         .collect();

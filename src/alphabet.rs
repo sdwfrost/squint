@@ -104,6 +104,16 @@ pub enum SeqMode {
     Codon,
     Protein,
     Dna,
+    /// Hybrid Codon+DNA switching mode for unannotated genomic loci (exons + introns + UTRs).
+    Hybrid,
+}
+
+impl SeqMode {
+    /// True for 4-nucleotide sequence alphabets (`Dna` and `Hybrid`).
+    #[inline]
+    pub fn is_dna_alphabet(self) -> bool {
+        matches!(self, SeqMode::Dna | SeqMode::Hybrid)
+    }
 }
 
 #[inline]
@@ -499,7 +509,7 @@ impl EncodedSeq {
                     has_unambiguous_internal_stop: false,
                 }
             }
-            SeqMode::Dna => {
+            SeqMode::Dna | SeqMode::Hybrid => {
                 let mut tokens = Vec::with_capacity(raw.raw_bytes.len());
                 let mut ambig_masks = Vec::with_capacity(raw.raw_bytes.len());
                 let mut sym_proj = Vec::with_capacity(raw.raw_bytes.len());

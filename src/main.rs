@@ -16,7 +16,7 @@ fn print_usage() {
     eprintln!(
         "SQUINT v0.1.0 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
-           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna] [-T threads] [--eval-ref]\n  \
+           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [-T threads] [--eval-ref]\n  \
            squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
            squint subset  <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
            squint inspect <in.hdb|in.hnex>\n"
@@ -292,8 +292,9 @@ fn main() {
                         "codon" => Some(SeqMode::Codon),
                         "protein" | "aa" => Some(SeqMode::Protein),
                         "dna" | "nt" => Some(SeqMode::Dna),
+                        "hybrid" | "exon-intron" | "codon+dna" => Some(SeqMode::Hybrid),
                         other => {
-                            eprintln!("Unknown mode '{}'. Expected auto|codon|protein|dna.", other);
+                            eprintln!("Unknown mode '{}'. Expected auto|codon|protein|dna|hybrid.", other);
                             process::exit(1);
                         }
                     };

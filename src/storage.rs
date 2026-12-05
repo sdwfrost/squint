@@ -418,6 +418,7 @@ fn mode_to_str(mode: SeqMode) -> &'static str {
         SeqMode::Protein => "protein",
         SeqMode::Dna => "dna",
         SeqMode::Codon => "codon",
+        SeqMode::Hybrid => "hybrid",
     }
 }
 
@@ -426,6 +427,7 @@ fn str_to_mode(s: &str) -> Result<SeqMode, String> {
         "protein" | "aa" => Ok(SeqMode::Protein),
         "dna" | "nt" => Ok(SeqMode::Dna),
         "codon" => Ok(SeqMode::Codon),
+        "hybrid" | "exon-intron" | "codon+dna" => Ok(SeqMode::Hybrid),
         other => Err(format!("Unknown sequence mode in archive: '{other}'")),
     }
 }
@@ -598,6 +600,7 @@ impl HierarchicalArchive {
                         num_present: np,
                         mean_fine_posterior: fine_p,
                         coarse_bubble_posterior: bub_p,
+                        coding_posterior: 0.0,
                     });
                 }
             }
@@ -935,7 +938,7 @@ pub fn write_hnex_str(arch: &HierarchicalArchive) -> String {
 
     let datatype = match arch.mode {
         SeqMode::Protein => "PROTEIN",
-        SeqMode::Dna | SeqMode::Codon => "DNA",
+        SeqMode::Dna | SeqMode::Codon | SeqMode::Hybrid => "DNA",
     };
 
     if let Some(comp0) = arch.components.first() {

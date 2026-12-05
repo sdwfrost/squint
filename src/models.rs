@@ -140,7 +140,7 @@ fn aa_physics() -> &'static IntrinsicAaPhysics {
 /// Default background frequencies for each mode derived from genetic-code combinatorics.
 pub fn default_background_pi(mode: SeqMode, gc: &GeneticCode) -> Vec<f64> {
     match mode {
-        SeqMode::Dna => vec![0.25; 4],
+        SeqMode::Dna | SeqMode::Hybrid => vec![0.25; 4],
         SeqMode::Codon => {
             let n_sense = gc.num_sense;
             vec![1.0 / (n_sense as f64); n_sense]
@@ -405,7 +405,7 @@ pub fn build_purine_pyrimidine_nt_matrix(t_nt: f64, pi_target: &[f64]) -> [f64; 
 pub fn column_niche_mixture_ln_prob(mode: SeqMode, counts: &[f64]) -> f64 {
     let phys = aa_physics();
     match mode {
-        SeqMode::Dna => {
+        SeqMode::Dna | SeqMode::Hybrid => {
             let ln_u = (phys.col_urns_dna.len() as f64).ln();
             let mut terms = [0.0f64; 5];
             for (u, urn) in phys.col_urns_dna.iter().enumerate() {
@@ -595,7 +595,7 @@ pub fn build_coarse_bubble_attractors(
     gc: &GeneticCode,
 ) -> Vec<Vec<f64>> {
     let k_alpha = pi_base.len();
-    if mode == SeqMode::Dna {
+    if mode.is_dna_alphabet() {
         // For non-coding DNA: AT-rich, GC-rich, Purine-rich, Pyrimidine-rich, Neutral
         let tilts: [[f64; 4]; 5] = [
             [2.2, 0.5, 0.5, 2.2], // AT-rich enhancer/promoter bubble
@@ -625,7 +625,7 @@ pub fn build_coarse_bubble_attractors(
             let aa = match mode {
                 SeqMode::Protein => tok,
                 SeqMode::Codon => gc.sense_to_aa[tok] as usize,
-                SeqMode::Dna => unreachable!(),
+                SeqMode::Dna | SeqMode::Hybrid => unreachable!(),
             };
             let z_a = phys.z[aa];
             let chg = AA_INTRINSIC_PROPS[aa][3];

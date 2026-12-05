@@ -59,6 +59,9 @@ pub struct AnnotatedColumn {
     pub mean_fine_posterior: f64,
     /// Mean posterior probability that present residues belong to a Coarse Homology Bubble across deeper splits.
     pub coarse_bubble_posterior: f64,
+    /// Mean posterior probability that present residues belong to a protein-coding codon state (Hybrid mode).
+    #[serde(default)]
+    pub coding_posterior: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +607,7 @@ struct ConsistentEdgeLookup {
     /// Sorted adjacent component-local partners `b` for each taxon `a`.
     nbrs: Vec<Vec<usize>>,
     bubble_x_by_seq: Vec<Vec<f64>>,
+    cod_x_by_seq: Vec<Vec<f64>>,
 }
 
 impl ConsistentEdgeLookup {
@@ -656,6 +660,9 @@ fn build_consistent_lookup(
     let mut direct_nbrs: Vec<Vec<usize>> = vec![Vec::new(); m];
 
     let mut bubble_x_by_seq: Vec<Vec<f64>> = (0..m)
+        .map(|a| vec![0.0f64; seq_lens[comp_indices[a]]])
+        .collect();
+    let mut cod_x_by_seq: Vec<Vec<f64>> = (0..m)
         .map(|a| vec![0.0f64; seq_lens[comp_indices[a]]])
         .collect();
     let mut bubble_norm = vec![0.0f64; m];
@@ -752,6 +759,22 @@ fn build_consistent_lookup(
             } else {
                 e.posterior
             };
+            if e.cod_posterior > 0.0 {
+                let (ia, ib) = if !flip {
+                    (e.idx_x, e.idx_y)
+                } else {
+                    (e.idx_y, e.idx_x)
+                };
+                if ia < la && ib < lb {
+                    let cp = if h_raw > 1e-6 {
+                        (e.cod_posterior / h_raw).clamp(0.0, 1.0) * pi_comp
+                    } else {
+                        e.cod_posterior
+                    };
+                    cod_x_by_seq[a][ia] += w_pair * cp;
+                    cod_x_by_seq[b][ib] += w_pair * cp;
+                }
+            }
             if p_edge >= 0.02 {
                 let (ia, ib) = if !flip {
                     (e.idx_x, e.idx_y)
@@ -847,6 +870,9 @@ fn build_consistent_lookup(
         if bubble_norm[a] > 0.0 {
             for v in &mut bubble_x_by_seq[a] {
                 *v /= bubble_norm[a];
+            }
+            for v in &mut cod_x_by_seq[a] {
+                *v = (*v / bubble_norm[a]).clamp(0.0, 1.0);
             }
         }
     }
@@ -1344,6 +1370,7 @@ fn build_consistent_lookup(
         meta_map,
         nbrs,
         bubble_x_by_seq,
+        cod_x_by_seq,
     }
 }
 
@@ -1402,7 +1429,7 @@ fn align_subprofiles_5state(
     let ml = left.cols.len();
     let mr = right.cols.len();
     let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
-    let k_dim = if mode == SeqMode::Dna { 4 } else { 20 };
+    let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
 
     let l_prof: Vec<(Vec<f64>, f64, f64)> = left
         .cols
@@ -1606,6 +1633,41 @@ fn align_subprofiles_5state(
         .iter()
         .map(|col| 2 * col.len() >= right.taxa.len())
         .collect();
+    let l_cod: Vec<f64> = if mode == SeqMode::Hybrid {
+        left.cols
+            .iter()
+            .map(|col| {
+                if col.is_empty() {
+                    0.0
+                } else {
+                    col.iter()
+                        .map(|&(ta, ia)| lookup.cod_x_by_seq[ta][ia])
+                        .sum::<f64>()
+                        / (col.len() as f64)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let r_cod: Vec<f64> = if mode == SeqMode::Hybrid {
+        right
+            .cols
+            .iter()
+            .map(|col| {
+                if col.is_empty() {
+                    0.0
+                } else {
+                    col.iter()
+                        .map(|&(tb, ib)| lookup.cod_x_by_seq[tb][ib])
+                        .sum::<f64>()
+                        / (col.len() as f64)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Sparse cross-column homology score S_fine(p, q) for p in 0..ml, q in 0..mr
     let mut right_pos_to_col = vec![Vec::new(); nr];
@@ -1749,7 +1811,345 @@ fn align_subprofiles_5state(
         }
     }
 
-    let ops: Vec<u8> = if ml.max(mr) <= 1_200 {
+    let ops: Vec<u8> = if mode == SeqMode::Hybrid {
+        // 9-State Mod-3 Frame-Preserving Hybrid Automaton:
+        //   0: H_PRE, 1: H_M,
+        //   2: H_L1, 3: H_L2, 4: H_L0 (left indel length == 1, 2, 0 mod 3)
+        //   5: H_R1, 6: H_R2, 7: H_R0 (right indel length == 1, 2, 0 mod 3)
+        //   8: H_BUB (bilateral unmerged horizon bubble)
+        // Inside coding exons (l_cod >= 0.40 || r_cod >= 0.40), re-entering H_M from a
+        // non-multiple-of-3 indel (H_L1/H_L2/H_R1/H_R2) pays FRAMESHIFT_REENTRY_COST,
+        // while 3k-bp in-frame indels (H_L0/H_R0) and ALL non-coding intron/UTR indels pay 0.0!
+        const NH: usize = 9;
+        const H_PRE: usize = 0;
+        const H_M: usize = 1;
+        const H_L1: usize = 2;
+        const H_L2: usize = 3;
+        const H_L0: usize = 4;
+        const H_R1: usize = 5;
+        const H_R2: usize = 6;
+        const H_R0: usize = 7;
+        const H_BUB: usize = 8;
+        const FRAMESHIFT_REENTRY_COST: f64 = 1.60;
+
+        #[inline(always)]
+        fn relax_h(
+            row: &mut [f64],
+            bt: &mut [u8],
+            dst_r: usize,
+            dst_b: usize,
+            cand_val: f64,
+            op: u8,
+            prev_s: usize,
+        ) {
+            if cand_val > row[dst_r] {
+                row[dst_r] = cand_val;
+                bt[dst_b] = (op << 4) | (prev_s as u8);
+            }
+        }
+
+        // Collect all positive-gain merges once
+        let mut pos_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ml];
+        let mut k_pos = 0usize;
+        for p_idx in 0..ml {
+            for &(q_idx, w_prob_sum, _) in &row_cands[p_idx] {
+                if let Some(gain) = eval_merge_gain(p_idx, q_idx, w_prob_sum) {
+                    pos_rows[p_idx].push((q_idx + 1, gain));
+                    k_pos += 1;
+                }
+            }
+        }
+
+        if k_pos == 0 {
+            let mut ops_empty = Vec::with_capacity(ml + mr);
+            ops_empty.resize(ml, 2u8);
+            ops_empty.resize(ml + mr, 3u8);
+            ops_empty
+        } else {
+            // Build bounds [q_lo[p], q_hi[p]]: full grid for ml.max(mr) <= 1_200, else Fenwick band
+            let (q_lo, q_hi) = if ml.max(mr) <= 1_200 {
+                (vec![0usize; ml + 1], vec![mr; ml + 1])
+            } else {
+                let mut bit: Vec<(f64, usize)> = vec![(0.0, usize::MAX); mr + 1];
+                let mut chain_nodes: Vec<(usize, usize, usize)> = Vec::with_capacity(k_pos);
+                let mut row_tmp: Vec<(usize, usize, f64, usize)> = Vec::new();
+                let mut best_chain_sc = -1.0f64;
+                let mut best_chain_end = usize::MAX;
+
+                for p in 1..=ml {
+                    if pos_rows[p - 1].is_empty() {
+                        continue;
+                    }
+                    row_tmp.clear();
+                    for &(q, gain) in &pos_rows[p - 1] {
+                        let mut idx = q - 1;
+                        let mut b_sc = 0.0f64;
+                        let mut b_idx = usize::MAX;
+                        while idx > 0 {
+                            let (v, vi) = bit[idx];
+                            if v > b_sc {
+                                b_sc = v;
+                                b_idx = vi;
+                            }
+                            idx -= idx & idx.wrapping_neg();
+                        }
+                        row_tmp.push((p, q, b_sc + gain, b_idx));
+                    }
+                    for &(cp, cq, sc, prev_idx) in &row_tmp {
+                        let cid = chain_nodes.len();
+                        chain_nodes.push((cp, cq, prev_idx));
+                        if sc > best_chain_sc {
+                            best_chain_sc = sc;
+                            best_chain_end = cid;
+                        }
+                        let mut idx = cq;
+                        while idx <= mr {
+                            if sc > bit[idx].0 {
+                                bit[idx] = (sc, cid);
+                            }
+                            idx += idx & idx.wrapping_neg();
+                        }
+                    }
+                }
+
+                let mut chain: Vec<(usize, usize)> = Vec::new();
+                let mut cur = best_chain_end;
+                while cur != usize::MAX {
+                    let (cp, cq, prev) = chain_nodes[cur];
+                    chain.push((cp, cq));
+                    cur = prev;
+                }
+                chain.reverse();
+
+                const W_PROF: usize = 192;
+                let mut ql = vec![mr; ml + 1];
+                let mut qh = vec![0usize; ml + 1];
+                let mut mark = |p: usize, lo: usize, hi: usize| {
+                    ql[p] = ql[p].min(lo.min(mr));
+                    qh[p] = qh[p].max(hi.min(mr));
+                };
+                let mark_span = |mark_fn: &mut dyn FnMut(usize, usize, usize),
+                                 pa: usize,
+                                 qa: usize,
+                                 pb: usize,
+                                 qb: usize| {
+                    let dp = pb - pa;
+                    let dq = qb - qa;
+                    if dp.max(dq) <= 1_000 && dp.saturating_mul(dq) <= 400_000 {
+                        let lo = qa.saturating_sub(W_PROF);
+                        let hi = (qb + W_PROF).min(mr);
+                        for p in pa..=pb {
+                            mark_fn(p, lo, hi);
+                        }
+                    } else {
+                        mark_fn(pa, qa.saturating_sub(W_PROF), (qa + W_PROF).min(mr));
+                        mark_fn(pb, qb.saturating_sub(W_PROF), (qb + W_PROF).min(mr));
+                        for p in pa..=pb {
+                            let center = qa + (p - pa) * dq / dp.max(1);
+                            mark_fn(p, center.saturating_sub(W_PROF), (center + W_PROF).min(mr));
+                        }
+                    }
+                };
+                let (p0, q0) = chain[0];
+                mark_span(&mut mark, 0, 0, p0, q0);
+                for r in 0..chain.len().saturating_sub(1) {
+                    let (pa, qa) = chain[r];
+                    let (pb, qb) = chain[r + 1];
+                    mark_span(&mut mark, pa, qa, pb, qb);
+                }
+                let &(pl, qlast) = chain.last().unwrap();
+                mark_span(&mut mark, pl, qlast, ml, mr);
+
+                for p in 1..=ml {
+                    let lo_lim = ql[p].saturating_sub(384);
+                    let hi_lim = (qh[p] + 384).min(mr);
+                    for &(q, _) in &pos_rows[p - 1] {
+                        if q >= lo_lim && q <= hi_lim {
+                            ql[p] = ql[p].min(q.saturating_sub(8));
+                            qh[p] = qh[p].max((q + 8).min(mr));
+                        }
+                    }
+                }
+                ql[0] = 0;
+                qh[ml] = mr;
+                for p in (0..ml).rev() {
+                    ql[p] = ql[p].min(ql[p + 1]);
+                }
+                for p in 1..=ml {
+                    qh[p] = qh[p].max(qh[p - 1]);
+                }
+                for p in 0..ml {
+                    if ql[p + 1] > qh[p] {
+                        qh[p] = ql[p + 1];
+                    }
+                }
+                for p in 1..=ml {
+                    qh[p] = qh[p].max(qh[p - 1]);
+                }
+                (ql, qh)
+            };
+
+            let mut row_off = Vec::with_capacity(ml + 2);
+            row_off.push(0usize);
+            let mut max_w = 0usize;
+            for p in 0..=ml {
+                let w = q_hi[p] - q_lo[p] + 1;
+                if w > max_w {
+                    max_w = w;
+                }
+                row_off.push(row_off[p] + w);
+            }
+
+            let mut dp_prev = vec![f64::NEG_INFINITY; max_w * NH];
+            let mut dp_cur = vec![f64::NEG_INFINITY; max_w * NH];
+            let mut bt = vec![0u8; row_off[ml + 1] * NH];
+
+            for p in 0..=ml {
+                let c_lo = q_lo[p];
+                let c_hi = q_hi[p];
+                let c_w = c_hi - c_lo + 1;
+                dp_cur[..c_w * NH].fill(f64::NEG_INFINITY);
+                if p == 0 {
+                    dp_cur[H_PRE] = 0.0;
+                }
+                let (p_lo, p_hi) = if p >= 1 {
+                    (q_lo[p - 1], q_hi[p - 1])
+                } else {
+                    (1, 0)
+                };
+                let c_base = row_off[p];
+                let mut cand_cursor = 0usize;
+                let row = if p >= 1 { &pos_rows[p - 1][..] } else { &[] };
+
+                for q in c_lo..=c_hi {
+                    if p == 0 && q == 0 {
+                        continue;
+                    }
+                    let qc = q - c_lo;
+                    let dst_b_base = (c_base + qc) * NH;
+                    if p >= 1 && q >= p_lo && q <= p_hi {
+                        let qp = q - p_lo;
+                        if l_is_anc[p - 1] {
+                            let v_pre = dp_prev[qp * NH + H_PRE];
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_PRE, dst_b_base + H_PRE, v_pre, 2, H_PRE);
+
+                            // Open or advance left indel mod 3
+                            let v_m = dp_prev[qp * NH + H_M] - INDEL_OPEN_COST;
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_L1, dst_b_base + H_L1, v_m, 2, H_M);
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_L2, dst_b_base + H_L2, dp_prev[qp * NH + H_L1], 2, H_L1);
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_L0, dst_b_base + H_L0, dp_prev[qp * NH + H_L2], 2, H_L2);
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_L1, dst_b_base + H_L1, dp_prev[qp * NH + H_L0], 2, H_L0);
+
+                            // Right indel followed by left indel -> bilateral bubble
+                            for &rs in &[H_R1, H_R2, H_R0, H_BUB] {
+                                relax_h(&mut dp_cur, &mut bt, qc * NH + H_BUB, dst_b_base + H_BUB, dp_prev[qp * NH + rs], 2, rs);
+                            }
+                        } else {
+                            for s in 0..NH {
+                                relax_h(&mut dp_cur, &mut bt, qc * NH + s, dst_b_base + s, dp_prev[qp * NH + s], 2, s);
+                            }
+                        }
+                    }
+                    if q > c_lo {
+                        if r_is_anc[q - 1] {
+                            let v_pre = dp_cur[(qc - 1) * NH + H_PRE];
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_PRE, dst_b_base + H_PRE, v_pre, 3, H_PRE);
+
+                            // Open or advance right indel mod 3
+                            let v_m = dp_cur[(qc - 1) * NH + H_M] - INDEL_OPEN_COST;
+                            let v_r1 = dp_cur[(qc - 1) * NH + H_R1];
+                            let v_r2 = dp_cur[(qc - 1) * NH + H_R2];
+                            let v_r0 = dp_cur[(qc - 1) * NH + H_R0];
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_R1, dst_b_base + H_R1, v_m, 3, H_M);
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_R2, dst_b_base + H_R2, v_r1, 3, H_R1);
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_R0, dst_b_base + H_R0, v_r2, 3, H_R2);
+                            relax_h(&mut dp_cur, &mut bt, qc * NH + H_R1, dst_b_base + H_R1, v_r0, 3, H_R0);
+
+                            // Left indel followed by right indel -> bilateral bubble
+                            for &ls in &[H_L1, H_L2, H_L0, H_BUB] {
+                                let v_ls = dp_cur[(qc - 1) * NH + ls];
+                                relax_h(&mut dp_cur, &mut bt, qc * NH + H_BUB, dst_b_base + H_BUB, v_ls, 3, ls);
+                            }
+                        } else {
+                            for s in 0..NH {
+                                let v_s = dp_cur[(qc - 1) * NH + s];
+                                relax_h(&mut dp_cur, &mut bt, qc * NH + s, dst_b_base + s, v_s, 3, s);
+                            }
+                        }
+                    }
+                    if p >= 1 && q >= 1 && (q - 1) >= p_lo && (q - 1) <= p_hi {
+                        while cand_cursor < row.len() && row[cand_cursor].0 < q {
+                            cand_cursor += 1;
+                        }
+                        if cand_cursor < row.len() && row[cand_cursor].0 == q {
+                            let gain = row[cand_cursor].1;
+                            let qp_prev = q - 1 - p_lo;
+                            let dst_r = qc * NH + H_M;
+                            let dst_b = dst_b_base + H_M;
+                            let is_cod = l_cod[p - 1] >= 0.40 || r_cod[q - 1] >= 0.40;
+                            let fs_pen = if is_cod { FRAMESHIFT_REENTRY_COST } else { 0.0 };
+
+                            for &ps in &[H_PRE, H_M, H_L0, H_R0] {
+                                relax_h(&mut dp_cur, &mut bt, dst_r, dst_b, dp_prev[qp_prev * NH + ps] + gain, 1, ps);
+                            }
+                            for &ps in &[H_L1, H_L2, H_R1, H_R2] {
+                                relax_h(&mut dp_cur, &mut bt, dst_r, dst_b, dp_prev[qp_prev * NH + ps] + gain - fs_pen, 1, ps);
+                            }
+                            relax_h(
+                                &mut dp_cur,
+                                &mut bt,
+                                dst_r,
+                                dst_b,
+                                dp_prev[qp_prev * NH + H_BUB] + gain - HORIZON_REENTRY_COST,
+                                1,
+                                H_BUB,
+                            );
+                        }
+                    }
+                }
+                std::mem::swap(&mut dp_prev, &mut dp_cur);
+            }
+
+            let end_q = mr - q_lo[ml];
+            let mut best_end_s = H_PRE;
+            let mut best_end_val = dp_prev[end_q * NH + H_PRE];
+            for s in 1..NH {
+                let refund = if s >= H_L1 { INDEL_OPEN_COST } else { 0.0 };
+                let val = dp_prev[end_q * NH + s] + refund;
+                if val > best_end_val {
+                    best_end_val = val;
+                    best_end_s = s;
+                }
+            }
+
+            let mut ops_h: Vec<u8> = Vec::with_capacity(ml + mr);
+            let mut cp = ml;
+            let mut cq = mr;
+            let mut cs = best_end_s;
+            while cp > 0 || cq > 0 {
+                let packed = bt[(row_off[cp] + (cq - q_lo[cp])) * NH + cs];
+                let op = packed >> 4;
+                let prev_s = (packed & 15) as usize;
+                ops_h.push(op);
+                match op {
+                    1 => {
+                        cp -= 1;
+                        cq -= 1;
+                    }
+                    2 => {
+                        cp -= 1;
+                    }
+                    3 => {
+                        cq -= 1;
+                    }
+                    _ => unreachable!(),
+                }
+                cs = prev_s;
+            }
+            ops_h.reverse();
+            ops_h
+        }
+    } else if ml.max(mr) <= 1_200 {
         let w_dp = mr + 1;
         let row_dp_len = w_dp * N_MS;
         let mut dp_prev = vec![f64::NEG_INFINITY; row_dp_len];
@@ -3354,7 +3754,7 @@ fn build_quick_component_profile(
         return None;
     }
     let mode = prepared.first().map(|p| p.seq.mode).unwrap_or(SeqMode::Protein);
-    let k_dim = if mode == SeqMode::Dna { 4 } else { 20 };
+    let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
 
     if m == 1 {
         let g0 = comp_indices[0];
@@ -3472,7 +3872,7 @@ fn colinear_chain_niche_gain(
     if mu < 14 || mv < 14 || lu + lv < 3 {
         return 0.0;
     }
-    let k_dim = if mode == SeqMode::Dna { 4 } else { 20 };
+    let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
     let min_occ_u = if lu >= 2 { 2 } else { 1 };
     let min_occ_v = if lv >= 2 { 2 } else { 1 };
     let min_denom = if lu >= 2 && lv >= 2 { 4 } else { 2 };
@@ -3853,7 +4253,7 @@ fn build_cohort_objective_ctx(
     gc: &GeneticCode,
 ) -> CohortObjectiveCtx {
     let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
-    let k_dim = if mode == SeqMode::Dna { 4 } else { 20 };
+    let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
 
     let mut omega_adj = vec![Vec::new(); m];
     let mut active_pairs = Vec::new();
@@ -4631,7 +5031,7 @@ fn reestimate_core_bionj_tree(
     m: usize,
 ) -> (PhyloNode, Vec<f64>) {
     let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
-    let k_dim = if mode == SeqMode::Dna { 4 } else { 20 };
+    let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
 
     let mut pi_counts = vec![0.5f64; k_dim];
     let mut tot_w = 0.5 * (k_dim as f64);
@@ -4912,6 +5312,7 @@ fn project_alignment_onto_tree_with_extras(
     }
 
     let bubble_src = bubble_x_override.unwrap_or_else(|| &lookup_opt.unwrap().bubble_x_by_seq);
+    let cod_src_opt = lookup_opt.map(|lk| &lk.cod_x_by_seq);
     let mut annotated_cols = Vec::with_capacity(num_cols);
     let mut num_global_fine = 0usize;
     let mut num_clade_local = 0usize;
@@ -4980,6 +5381,19 @@ fn project_alignment_onto_tree_with_extras(
             ColumnScale::CladeLocalFine
         };
 
+        let mean_cod = if let Some(csrc) = cod_src_opt {
+            if occ > 0 {
+                col.iter()
+                    .map(|&(t, pos)| csrc.get(t).and_then(|v| v.get(pos)).copied().unwrap_or(0.0))
+                    .sum::<f64>()
+                    / (occ as f64)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
         annotated_cols.push(AnnotatedColumn {
             col_index: c_idx,
             scale,
@@ -4987,6 +5401,7 @@ fn project_alignment_onto_tree_with_extras(
             num_present: occ,
             mean_fine_posterior: mean_post,
             coarse_bubble_posterior: mean_bub,
+            coding_posterior: mean_cod,
         });
     }
 
@@ -5038,7 +5453,7 @@ fn project_alignment_onto_tree_with_extras(
                     if l_cnt > 0 && r_cnt > 0 {
                         let anc_ul = ul.iter().filter(|x| x.1).count();
                         let anc_ur = ur.iter().filter(|x| x.1).count();
-                        let min_anc_cols = if mode == SeqMode::Dna { 9 } else { 3 };
+                        let min_anc_cols = if mode.is_dna_alphabet() { 9 } else { 3 };
                         if seen_anchor && anc_ul >= min_anc_cols && anc_ur >= min_anc_cols {
                             let mut counts_l = [0usize; NUM_BIOPHYS_CLASSES];
                             let mut counts_r = [0usize; NUM_BIOPHYS_CLASSES];
@@ -5062,7 +5477,7 @@ fn project_alignment_onto_tree_with_extras(
                                         Some((lo, hi)) => Some((lo.min(ia), hi.max(ia))),
                                     };
                                     let sym = comp_seqs[ta].sym_proj[ia] as usize;
-                                    if mode == SeqMode::Dna {
+                                    if mode.is_dna_alphabet() {
                                         if sym < 4 {
                                             nt_l[sym] += 1;
                                             nl += 1;
@@ -5087,7 +5502,7 @@ fn project_alignment_onto_tree_with_extras(
                                         Some((lo, hi)) => Some((lo.min(ib), hi.max(ib))),
                                     };
                                     let sym = comp_seqs[tb].sym_proj[ib] as usize;
-                                    if mode == SeqMode::Dna {
+                                    if mode.is_dna_alphabet() {
                                         if sym < 4 {
                                             nt_r[sym] += 1;
                                             nr += 1;
@@ -5101,7 +5516,7 @@ fn project_alignment_onto_tree_with_extras(
                                     }
                                 }
                             }
-                            let min_sym = if mode == SeqMode::Dna { 9 } else { 3 };
+                            let min_sym = if mode.is_dna_alphabet() { 9 } else { 3 };
                             if nl >= min_sym && nr >= min_sym {
                                 let left_intervals: Vec<(usize, usize, usize)> = l_bounds
                                     .into_iter()
@@ -5113,7 +5528,7 @@ fn project_alignment_onto_tree_with_extras(
                                     .enumerate()
                                     .filter_map(|(t, opt)| opt.map(|(lo, hi)| (t, lo, hi - lo + 1)))
                                     .collect();
-                                let (dom_label, gain, d_hydro, d_chg) = if mode == SeqMode::Dna {
+                                let (dom_label, gain, d_hydro, d_chg) = if mode.is_dna_alphabet() {
                                     let (lbl, gn, d_gc, d_pur) =
                                         summarize_dna_bubble_composition(&nt_l, &nt_r);
                                     (
@@ -5247,8 +5662,8 @@ fn verify_colinear_attachment(
     if u.seq.non_ambig_len * 10 < lu * 9 {
         return None;
     }
-    let k_dim = if mode == SeqMode::Dna { 4u8 } else { 20u8 };
-    let (num_req, den_req) = if mode == SeqMode::Dna {
+    let k_dim = if mode.is_dna_alphabet() { 4u8 } else { 20u8 };
+    let (num_req, den_req) = if mode.is_dna_alphabet() {
         (24usize, 25usize) // 96%
     } else {
         (19usize, 20usize) // 95%
@@ -5336,7 +5751,7 @@ fn verify_colinear_attachment(
         return None;
     }
 
-    let one_minus_bg = if mode == SeqMode::Dna { 0.75 } else { 0.95 };
+    let one_minus_bg = if mode.is_dna_alphabet() { 0.75 } else { 0.95 };
     let p_mm = 1.0 - (info_match as f64) / (info_tot as f64);
     let d_leaf = if p_mm <= 0.0 {
         0.0
@@ -5686,7 +6101,7 @@ pub fn analyze_unaligned_cohort(
         .collect();
     let seq_lens: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
     let non_ambig_lens: Vec<usize> = prepared.iter().map(|p| p.seq.non_ambig_len).collect();
-    if n >= 2 {
+    if n >= 2 && mode != SeqMode::Hybrid {
         prewarm_path_partitions_for_cohort(&seq_lens, &tables.regimes, PRIOR_MEAN_LEN);
     }
     let single_null_nats: Vec<f64> = prepared.iter().map(|p| p.l0_nats).collect();
@@ -5717,6 +6132,7 @@ pub fn analyze_unaligned_cohort(
                 num_present: 1,
                 mean_fine_posterior: 1.0,
                 coarse_bubble_posterior: 0.0,
+                coding_posterior: 0.0,
             })
             .collect();
         let (tree_nodes, root_node_id, newick_tree) =
@@ -5988,6 +6404,7 @@ pub fn analyze_unaligned_cohort(
                     num_present: 1,
                     mean_fine_posterior: 1.0,
                     coarse_bubble_posterior: 0.0,
+                    coding_posterior: 0.0,
                 })
                 .collect();
             let (tree_nodes, root_node_id, newick_tree) =
@@ -6041,6 +6458,7 @@ pub fn analyze_unaligned_cohort(
                 meta_map: HashMap::new(),
                 nbrs: vec![Vec::new()],
                 bubble_x_by_seq: vec![vec![0.0; lm]],
+                cod_x_by_seq: vec![vec![0.0; lm]],
             };
             (cols, PhyloNode::Leaf(0), empty_lookup)
         } else {
