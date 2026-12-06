@@ -3,12 +3,23 @@ import init, { WasmSquint } from './pkg/squint.js';
 
 let engine = null;
 let ready = false;
+let initPromise = null;
 
-async function ensureInitialized() {
-  if (ready && engine) return;
-  await init();
-  engine = new WasmSquint();
-  ready = true;
+function ensureInitialized() {
+  if (ready && engine) return Promise.resolve();
+  if (!initPromise) {
+    initPromise = (async () => {
+      try {
+        await init();
+        engine = new WasmSquint();
+        ready = true;
+      } catch (err) {
+        initPromise = null;
+        throw err;
+      }
+    })();
+  }
+  return initPromise;
 }
 
 self.onmessage = async (ev) => {

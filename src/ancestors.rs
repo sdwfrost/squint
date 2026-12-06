@@ -117,18 +117,18 @@ fn parse_nwk_subtree(bytes: &[u8], pos: &mut usize) -> Result<ParsedNwkNode, Str
         if bytes[*p] == b'\'' || bytes[*p] == b'"' {
             let q = bytes[*p];
             *p += 1;
-            let mut out = String::new();
+            let mut out_bytes: Vec<u8> = Vec::new();
             while *p < bytes.len() {
                 if bytes[*p] == q {
                     if q == b'\'' && *p + 1 < bytes.len() && bytes[*p + 1] == b'\'' {
-                        out.push('\'');
+                        out_bytes.push(b'\'');
                         *p += 2;
                         continue;
                     }
                     *p += 1;
-                    return Ok(out);
+                    return Ok(String::from_utf8_lossy(&out_bytes).into_owned());
                 }
-                out.push(bytes[*p] as char);
+                out_bytes.push(bytes[*p]);
                 *p += 1;
             }
             return Err("Unterminated quoted Newick label".to_string());
@@ -213,6 +213,7 @@ fn parse_nwk_subtree(bytes: &[u8], pos: &mut usize) -> Result<ParsedNwkNode, Str
 #[derive(Debug, Clone)]
 struct WorkingNode {
     node_id: usize,
+    orig_node_id: usize,
     is_leaf: bool,
     label: String,
     left: Option<usize>,
@@ -227,6 +228,7 @@ struct WorkingNode {
 struct WorkingTree {
     root: usize,
     nodes: Vec<WorkingNode>,
+    orig_id_to_idx: HashMap<usize, usize>,
 }
 
 fn fill_desc_leaves(nodes: &mut [WorkingNode], u: usize) -> Vec<usize> {
@@ -262,50 +264,88 @@ fn format_newick_node(nodes: &[WorkingNode], u: usize) -> String {
     )
 }
 
-fn build_working_tree_from_archive(comp: &ArchComponent, seqs: &[&ArchSeq]) -> WorkingTree {
+fn build_working_tree_from_archive(
+    comp: &ArchComponent,
+    seqs: &[&ArchSeq],
+) -> Result<WorkingTree, String> {
     let m = comp.seq_ids.len();
+    let mut orig_id_to_idx: HashMap<usize, usize> = HashMap::with_capacity(comp.tree_nodes.len());
+    for (dense_idx, tn) in comp.tree_nodes.iter().enumerate() {
+        orig_id_to_idx.insert(tn.node_id, dense_idx);
+    }
     let mut nodes: Vec<WorkingNode> = Vec::with_capacity(comp.tree_nodes.len());
-    for tn in &comp.tree_nodes {
+    for (dense_idx, tn) in comp.tree_nodes.iter().enumerate() {
         let label = if let Some(loc) = tn.local_seq_idx {
-            seqs[loc].name.clone()
+            let s = seqs
+                .get(loc)
+                .ok_or_else(|| format!("Leaf local_seq_idx={loc} out of bounds (m={m})"))?;
+            s.name.clone()
         } else {
             tn.label.clone()
         };
+        let left = match tn.left_node_id {
+            Some(lid) => Some(
+                *orig_id_to_idx
+                    .get(&lid)
+                    .ok_or_else(|| format!("Missing left_node_id={lid} in tree_nodes"))?,
+            ),
+            None => None,
+        };
+        let right = match tn.right_node_id {
+            Some(rid) => Some(
+                *orig_id_to_idx
+                    .get(&rid)
+                    .ok_or_else(|| format!("Missing right_node_id={rid} in tree_nodes"))?,
+            ),
+            None => None,
+        };
         nodes.push(WorkingNode {
-            node_id: tn.node_id,
+            node_id: dense_idx,
+            orig_node_id: tn.node_id,
             is_leaf: tn.is_leaf,
             label,
-            left: tn.left_node_id,
-            right: tn.right_node_id,
+            left,
+            right,
             len_left: tn.len_left.max(0.0),
             len_right: tn.len_right.max(0.0),
             local_seq_idx: tn.local_seq_idx,
             desc_leaves: Vec::with_capacity(m),
         });
     }
-    let root = comp.root_node_id;
+    let root = *orig_id_to_idx
+        .get(&comp.root_node_id)
+        .ok_or_else(|| format!("Missing root_node_id={} in tree_nodes", comp.root_node_id))?;
     let _ = fill_desc_leaves(&mut nodes, root);
-    WorkingTree { root, nodes }
+    Ok(WorkingTree {
+        root,
+        nodes,
+        orig_id_to_idx,
+    })
 }
 
 fn parse_fixed_working_tree(
     nwk_str: &str,
     seqs: &[&ArchSeq],
 ) -> Result<WorkingTree, String> {
-    let mut trimmed = nwk_str.trim();
-    if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
-        trimmed = first_line.trim();
-    }
-    // Extract Newick portion if multiple lines exist
-    let nwk_clean = nwk_str.trim();
+    let stripped = nwk_str.strip_prefix('\u{FEFF}').unwrap_or(nwk_str).trim();
+    let nwk_clean = if stripped.contains(';') {
+        stripped
+    } else if let Some(first_line) = stripped.lines().find(|l| !l.trim().is_empty()) {
+        first_line.trim()
+    } else {
+        stripped
+    };
     let mut pos = 0usize;
     let parsed = parse_nwk_subtree(nwk_clean.as_bytes(), &mut pos)?;
-    let _ = trimmed;
 
     let m = seqs.len();
+    let mut exact_to_loc: HashMap<&str, usize> = HashMap::with_capacity(m);
     let mut lower_to_loc: HashMap<String, usize> = HashMap::with_capacity(m);
     for (loc, s) in seqs.iter().enumerate() {
-        lower_to_loc.insert(s.name.to_ascii_lowercase(), loc);
+        exact_to_loc.insert(s.name.as_str(), loc);
+        lower_to_loc
+            .entry(s.name.to_ascii_lowercase())
+            .or_insert(loc);
     }
 
     let mut leaf_nodes: Vec<Option<WorkingNode>> = vec![None; m];
@@ -315,6 +355,7 @@ fn parse_fixed_working_tree(
     fn convert_node(
         pn: &ParsedNwkNode,
         seqs: &[&ArchSeq],
+        exact_to_loc: &HashMap<&str, usize>,
         lower_to_loc: &HashMap<String, usize>,
         leaf_nodes: &mut [Option<WorkingNode>],
         int_nodes: &mut Vec<WorkingNode>,
@@ -330,15 +371,21 @@ fn parse_fixed_working_tree(
             0.05
         };
         if pn.children.is_empty() {
-            let key = pn.label.trim().to_ascii_lowercase();
-            let loc = *lower_to_loc
-                .get(&key)
-                .ok_or_else(|| format!("Tree leaf '{}' does not match component sequences", pn.label))?;
+            let trimmed_lbl = pn.label.trim();
+            let loc = if let Some(&loc) = exact_to_loc.get(trimmed_lbl) {
+                loc
+            } else {
+                let key = trimmed_lbl.to_ascii_lowercase();
+                *lower_to_loc.get(&key).ok_or_else(|| {
+                    format!("Tree leaf '{}' does not match component sequences", pn.label)
+                })?
+            };
             if leaf_nodes[loc].is_some() {
                 return Err(format!("Duplicate leaf '{}' in Newick tree", pn.label));
             }
             leaf_nodes[loc] = Some(WorkingNode {
                 node_id: loc,
+                orig_node_id: loc,
                 is_leaf: true,
                 label: seqs[loc].name.clone(),
                 left: None,
@@ -357,6 +404,7 @@ fn parse_fixed_working_tree(
             child_ids.push(convert_node(
                 ch,
                 seqs,
+                exact_to_loc,
                 lower_to_loc,
                 leaf_nodes,
                 int_nodes,
@@ -380,6 +428,7 @@ fn parse_fixed_working_tree(
             };
             int_nodes.push(WorkingNode {
                 node_id: nid,
+                orig_node_id: nid,
                 is_leaf: false,
                 label: lbl,
                 left: Some(cur.0),
@@ -397,6 +446,7 @@ fn parse_fixed_working_tree(
     let (root, _) = convert_node(
         &parsed,
         seqs,
+        &exact_to_loc,
         &lower_to_loc,
         &mut leaf_nodes,
         &mut int_nodes,
@@ -423,8 +473,13 @@ fn parse_fixed_working_tree(
             }
         }
     }
+    let orig_id_to_idx: HashMap<usize, usize> = (0..nodes.len()).map(|i| (i, i)).collect();
     let _ = fill_desc_leaves(&mut nodes, root);
-    Ok(WorkingTree { root, nodes })
+    Ok(WorkingTree {
+        root,
+        nodes,
+        orig_id_to_idx,
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -454,69 +509,53 @@ fn alphabet_labels(mode: SeqMode, gc: &GeneticCode) -> Vec<String> {
     }
 }
 
-/// Returns `(is_gap, likelihood_mask)` for a leaf token.
-fn encode_token_mask(tok: &[u8], mode: SeqMode, gc: &GeneticCode) -> (bool, Vec<f64>) {
+/// Encodes a leaf token into a compact `u64` state bitmask (`0` = gap; non-zero bitmask = allowed states `0..k`).
+#[inline]
+fn encode_token_bits(tok: &[u8], mode: SeqMode, gc: &GeneticCode) -> u64 {
     let k = match mode {
         SeqMode::Dna | SeqMode::Hybrid => 4,
         SeqMode::Protein => 20,
         SeqMode::Codon => gc.num_sense,
     };
+    let all_ones = (1u64 << k) - 1;
     if tok.iter().all(|&b| b == b'-' || b == b'.' || b == b'?') {
-        return (true, vec![1.0; k]);
+        return 0;
     }
     match mode {
-        SeqMode::Dna | SeqMode::Hybrid => {
-            if let Some(m) = byte_to_nt_mask(tok[0]) {
-                let mut v = vec![0.0; 4];
-                for i in 0..4 {
-                    if (m & (1 << i)) != 0 {
-                        v[i] = 1.0;
-                    }
-                }
-                (false, v)
-            } else {
-                (false, vec![1.0; 4])
-            }
-        }
-        SeqMode::Protein => {
-            if let Some(m) = byte_to_aa_mask(tok[0]) {
-                let mut v = vec![0.0; 20];
-                for i in 0..20 {
-                    if (m & (1 << i)) != 0 {
-                        v[i] = 1.0;
-                    }
-                }
-                (false, v)
-            } else {
-                (false, vec![1.0; 20])
-            }
-        }
+        SeqMode::Dna | SeqMode::Hybrid => match byte_to_nt_mask(tok[0]) {
+            Some(m) if m != 0 => (m as u64) & all_ones,
+            _ => all_ones,
+        },
+        SeqMode::Protein => match byte_to_aa_mask(tok[0]) {
+            Some(m) if m != 0 => (m as u64) & all_ones,
+            _ => all_ones,
+        },
         SeqMode::Codon => {
             if tok.len() < 3 {
-                return (true, vec![1.0; k]);
+                return 0;
             }
-            let m0 = byte_to_nt_mask(tok[0]);
-            let m1 = byte_to_nt_mask(tok[1]);
-            let m2 = byte_to_nt_mask(tok[2]);
-            let (Some(a), Some(b), Some(c)) = (m0, m1, m2) else {
-                return (true, vec![1.0; k]);
+            let (Some(a), Some(b), Some(c)) = (
+                byte_to_nt_mask(tok[0]),
+                byte_to_nt_mask(tok[1]),
+                byte_to_nt_mask(tok[2]),
+            ) else {
+                return 0;
             };
-            let mut v = vec![0.0; k];
-            let mut count = 0usize;
+            let mut bits = 0u64;
             for (s, &tr) in gc.sense_to_triplet.iter().enumerate() {
                 let b0 = 1u8 << (tr >> 4);
                 let b1 = 1u8 << ((tr >> 2) & 3);
                 let b2 = 1u8 << (tr & 3);
                 if (a & b0) != 0 && (b & b1) != 0 && (c & b2) != 0 {
-                    v[s] = 1.0;
-                    count += 1;
+                    bits |= 1u64 << s;
                 }
             }
-            if count == 0 {
+            if bits == 0 {
                 // Stop or invalid codon treated as missing mask
-                return (false, vec![1.0; k]);
+                all_ones
+            } else {
+                bits
             }
-            (false, v)
         }
     }
 }
@@ -531,30 +570,27 @@ fn token_step(mode: SeqMode) -> usize {
 }
 
 fn estimate_empirical_pi(
-    col_masks: &[Vec<(bool, Vec<f64>)>],
+    col_masks: &[u64],
     mode: SeqMode,
     gc: &GeneticCode,
 ) -> Vec<f64> {
     let prior = default_background_pi(mode, gc);
     let k = prior.len();
     let mut counts: Vec<f64> = prior.iter().map(|&p| 2.0 * p).collect();
-    for col in col_masks {
-        for (is_gap, mask) in col {
-            if *is_gap {
-                continue;
-            }
-            let nnz: usize = mask.iter().filter(|&&x| x > 0.0).count();
-            if nnz == 1 {
-                if let Some(pos) = mask.iter().position(|&x| x > 0.0) {
-                    counts[pos] += 1.0;
-                }
-            } else if nnz > 0 && nnz < k {
-                let w = 1.0 / (nnz as f64);
-                for (i, &x) in mask.iter().enumerate() {
-                    if x > 0.0 {
-                        counts[i] += w;
-                    }
-                }
+    for &bits in col_masks {
+        if bits == 0 {
+            continue;
+        }
+        let nnz = bits.count_ones() as usize;
+        if nnz == 1 {
+            counts[bits.trailing_zeros() as usize] += 1.0;
+        } else if nnz > 0 && nnz < k {
+            let w = 1.0 / (nnz as f64);
+            let mut rem = bits;
+            while rem != 0 {
+                let s = rem.trailing_zeros() as usize;
+                counts[s] += w;
+                rem &= rem - 1;
             }
         }
     }
@@ -661,50 +697,37 @@ fn build_mixture_classes(
 
 struct CompiledPattern {
     weight: f64,
-    leaf_masks: Vec<Vec<f64>>, // [m][k]
+    leaf_bits: Vec<u64>, // [m], non-zero bitmask over 0..k
 }
 
 fn compress_global_patterns(
-    col_masks: &[Vec<(bool, Vec<f64>)>],
+    col_masks: &[u64],
+    m: usize,
     scales: &[ColumnScale],
     k: usize,
 ) -> Vec<CompiledPattern> {
-    let mut pat_map: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut pat_map: HashMap<Vec<u64>, usize> = HashMap::new();
     let mut patterns: Vec<CompiledPattern> = Vec::new();
-    let default_ones = vec![1.0; k];
+    let all_ones = (1u64 << k) - 1;
     for (c_idx, &sc) in scales.iter().enumerate() {
         if sc != ColumnScale::GlobalFine {
             continue;
         }
-        let col = &col_masks[c_idx];
-        let mut has_data = false;
-        let mut key = Vec::with_capacity(col.len() * 4);
-        for (is_gap, mask) in col {
-            if !*is_gap {
-                has_data = true;
-            }
-            let mut bits = 0u64;
-            for (i, &v) in mask.iter().enumerate() {
-                if v > 0.0 && i < 64 {
-                    bits |= 1u64 << i;
-                }
-            }
-            key.extend_from_slice(&bits.to_le_bytes());
-        }
-        if !has_data {
+        let col = &col_masks[c_idx * m..(c_idx + 1) * m];
+        if col.iter().all(|&b| b == 0) {
             continue;
         }
-        if let Some(&pidx) = pat_map.get(&key) {
+        let leaf_bits: Vec<u64> = col
+            .iter()
+            .map(|&b| if b == 0 { all_ones } else { b })
+            .collect();
+        if let Some(&pidx) = pat_map.get(&leaf_bits) {
             patterns[pidx].weight += 1.0;
         } else {
-            let leaf_masks = col
-                .iter()
-                .map(|(is_gap, m)| if *is_gap { default_ones.clone() } else { m.clone() })
-                .collect();
-            pat_map.insert(key, patterns.len());
+            pat_map.insert(leaf_bits.clone(), patterns.len());
             patterns.push(CompiledPattern {
                 weight: 1.0,
-                leaf_masks,
+                leaf_bits,
             });
         }
     }
@@ -712,94 +735,140 @@ fn compress_global_patterns(
 }
 
 struct SubtreeMessages {
-    /// Postorder down likelihoods: `[node_id][state]` normalized to sum = 1.
-    down: Vec<Vec<f64>>,
+    /// Postorder down likelihoods: `[node_id * k + state]` normalized to sum = 1.
+    down: Vec<f64>,
+    log_scales: Vec<f64>,
     /// Log marginal likelihood `ln P(X_pat | subtree_root, class)`.
     ln_like: f64,
+}
+
+#[inline]
+fn recompute_internal_down_node(
+    u: usize,
+    l: usize,
+    r: usize,
+    pl: &[f64],
+    pr: &[f64],
+    down: &mut [f64],
+    log_scales: &mut [f64],
+    k: usize,
+) {
+    let mut max_v = 0.0f64;
+    let l_off = l * k;
+    let r_off = r * k;
+    let u_off = u * k;
+    for a in 0..k {
+        let mut sum_l = 0.0f64;
+        let mut sum_r = 0.0f64;
+        let row_l = &pl[a * k..(a + 1) * k];
+        let row_r = &pr[a * k..(a + 1) * k];
+        for b in 0..k {
+            sum_l += row_l[b] * down[l_off + b];
+            sum_r += row_r[b] * down[r_off + b];
+        }
+        let prod = sum_l * sum_r;
+        down[u_off + a] = prod;
+        if prod > max_v {
+            max_v = prod;
+        }
+    }
+    let mut s = 0.0f64;
+    if max_v > 0.0 {
+        let inv = 1.0 / max_v;
+        for a in 0..k {
+            down[u_off + a] *= inv;
+            s += down[u_off + a];
+        }
+        let inv_s = 1.0 / s.max(1e-300);
+        for a in 0..k {
+            down[u_off + a] *= inv_s;
+        }
+        log_scales[u] = log_scales[l] + log_scales[r] + (max_v * s).ln();
+    } else {
+        let unif = 1.0 / (k as f64);
+        for a in 0..k {
+            down[u_off + a] = unif;
+        }
+        log_scales[u] = -1e9;
+    }
+}
+
+#[inline]
+fn compute_root_ln_like(
+    subtree_root: usize,
+    down: &[f64],
+    log_scales: &[f64],
+    pi: &[f64],
+    k: usize,
+) -> f64 {
+    let mut root_dot = 0.0f64;
+    let r_off = subtree_root * k;
+    for a in 0..k {
+        root_dot += pi[a] * down[r_off + a];
+    }
+    if root_dot > 0.0 {
+        log_scales[subtree_root] + root_dot.ln()
+    } else {
+        -1e9
+    }
 }
 
 fn eval_subtree_down(
     tree: &WorkingTree,
     subtree_root: usize,
-    leaf_masks: &[Vec<f64>],
+    leaf_bits: &[u64],
     edge_mats_left: &[Vec<f64>],
     edge_mats_right: &[Vec<f64>],
     pi: &[f64],
     k: usize,
 ) -> SubtreeMessages {
     let n_nodes = tree.nodes.len();
-    let mut down = vec![vec![0.0; k]; n_nodes];
+    let mut down = vec![0.0f64; n_nodes * k];
     let mut log_scales = vec![0.0f64; n_nodes];
 
     fn rec(
         u: usize,
         tree: &WorkingTree,
-        leaf_masks: &[Vec<f64>],
+        leaf_bits: &[u64],
         edge_mats_left: &[Vec<f64>],
         edge_mats_right: &[Vec<f64>],
-        down: &mut [Vec<f64>],
+        down: &mut [f64],
         log_scales: &mut [f64],
         k: usize,
     ) {
         let nd = &tree.nodes[u];
         if nd.is_leaf {
             let loc = nd.local_seq_idx.unwrap();
-            let msk = &leaf_masks[loc];
-            let s: f64 = msk.iter().sum();
+            let bits = leaf_bits[loc];
+            let s = bits.count_ones() as f64;
             let inv = if s > 0.0 { 1.0 / s } else { 1.0 };
+            let u_off = u * k;
             for i in 0..k {
-                down[u][i] = msk[i] * inv;
+                down[u_off + i] = if (bits & (1u64 << i)) != 0 { inv } else { 0.0 };
             }
             log_scales[u] = if s > 0.0 { s.ln() } else { -1e9 };
             return;
         }
         let l = nd.left.unwrap();
         let r = nd.right.unwrap();
-        rec(l, tree, leaf_masks, edge_mats_left, edge_mats_right, down, log_scales, k);
-        rec(r, tree, leaf_masks, edge_mats_left, edge_mats_right, down, log_scales, k);
-
-        let pl = &edge_mats_left[u];
-        let pr = &edge_mats_right[u];
-        let mut max_v = 0.0f64;
-        for a in 0..k {
-            let mut sum_l = 0.0f64;
-            let mut sum_r = 0.0f64;
-            let row_l = &pl[a * k..(a + 1) * k];
-            let row_r = &pr[a * k..(a + 1) * k];
-            for b in 0..k {
-                sum_l += row_l[b] * down[l][b];
-                sum_r += row_r[b] * down[r][b];
-            }
-            let prod = sum_l * sum_r;
-            down[u][a] = prod;
-            if prod > max_v {
-                max_v = prod;
-            }
-        }
-        let mut s = 0.0f64;
-        if max_v > 0.0 {
-            let inv = 1.0 / max_v;
-            for a in 0..k {
-                down[u][a] *= inv;
-                s += down[u][a];
-            }
-            let inv_s = 1.0 / s.max(1e-300);
-            for a in 0..k {
-                down[u][a] *= inv_s;
-            }
-            log_scales[u] = log_scales[l] + log_scales[r] + (max_v * s).ln();
-        } else {
-            for a in 0..k {
-                down[u][a] = 1.0 / (k as f64);
-            }
-            log_scales[u] = -1e9;
-        }
+        rec(l, tree, leaf_bits, edge_mats_left, edge_mats_right, down, log_scales, k);
+        rec(r, tree, leaf_bits, edge_mats_left, edge_mats_right, down, log_scales, k);
+        recompute_internal_down_node(
+            u,
+            l,
+            r,
+            &edge_mats_left[u],
+            &edge_mats_right[u],
+            down,
+            log_scales,
+            k,
+        );
     }
 
     rec(
         subtree_root,
         tree,
-        leaf_masks,
+        leaf_bits,
         edge_mats_left,
         edge_mats_right,
         &mut down,
@@ -807,18 +876,10 @@ fn eval_subtree_down(
         k,
     );
 
-    let mut root_dot = 0.0f64;
-    for a in 0..k {
-        root_dot += pi[a] * down[subtree_root][a];
-    }
-    let ln_like = if root_dot > 0.0 {
-        log_scales[subtree_root] + root_dot.ln()
-    } else {
-        -1e9
-    };
-
+    let ln_like = compute_root_ln_like(subtree_root, &down, &log_scales, pi, k);
     SubtreeMessages {
         down,
+        log_scales,
         ln_like,
     }
 }
@@ -829,20 +890,20 @@ fn eval_subtree_up_and_posteriors(
     edge_mats_left: &[Vec<f64>],
     edge_mats_right: &[Vec<f64>],
     pi: &[f64],
-    down: &[Vec<f64>],
+    down: &[f64],
     k: usize,
-) -> Vec<Vec<f64>> {
+) -> Vec<f64> {
     let n_nodes = tree.nodes.len();
-    let mut up = vec![vec![0.0; k]; n_nodes];
-    up[subtree_root].copy_from_slice(pi);
+    let mut up = vec![0.0f64; n_nodes * k];
+    up[subtree_root * k..(subtree_root + 1) * k].copy_from_slice(pi);
 
     fn rec_up(
         u: usize,
         tree: &WorkingTree,
         edge_mats_left: &[Vec<f64>],
         edge_mats_right: &[Vec<f64>],
-        down: &[Vec<f64>],
-        up: &mut [Vec<f64>],
+        down: &[f64],
+        up: &mut [f64],
         k: usize,
     ) {
         let nd = &tree.nodes[u];
@@ -853,70 +914,72 @@ fn eval_subtree_up_and_posteriors(
         let r = nd.right.unwrap();
         let pl = &edge_mats_left[u];
         let pr = &edge_mats_right[u];
+        let u_off = u * k;
+        let l_off = l * k;
+        let r_off = r * k;
 
-        // Sibling conditional messages at parent `u`
-        let mut msg_l = vec![0.0; k];
-        let mut msg_r = vec![0.0; k];
+        let mut msg_l = [0.0f64; 64];
+        let mut msg_r = [0.0f64; 64];
         for a in 0..k {
             let row_l = &pl[a * k..(a + 1) * k];
             let row_r = &pr[a * k..(a + 1) * k];
             let mut sl = 0.0f64;
             let mut sr = 0.0f64;
             for b in 0..k {
-                sl += row_l[b] * down[l][b];
-                sr += row_r[b] * down[r][b];
+                sl += row_l[b] * down[l_off + b];
+                sr += row_r[b] * down[r_off + b];
             }
             msg_l[a] = sl;
             msg_r[a] = sr;
         }
 
-        // Propagate to left child `l`: up[l][b] \propto \sum_a up[u][a] * msg_r[a] * P_l(a -> b)
         let mut up_l_sum = 0.0f64;
-        let mut env_for_l = vec![0.0; k];
+        let mut env_for_l = [0.0f64; 64];
         for a in 0..k {
-            env_for_l[a] = up[u][a] * msg_r[a];
+            env_for_l[a] = up[u_off + a] * msg_r[a];
         }
         for b in 0..k {
             let mut acc = 0.0f64;
             for a in 0..k {
                 acc += env_for_l[a] * pl[a * k + b];
             }
-            up[l][b] = acc;
+            up[l_off + b] = acc;
             up_l_sum += acc;
         }
         if up_l_sum > 0.0 {
             let inv = 1.0 / up_l_sum;
-            for v in &mut up[l] {
+            for v in &mut up[l_off..l_off + k] {
                 *v *= inv;
             }
         } else {
-            for v in &mut up[l] {
-                *v = 1.0 / (k as f64);
+            let unif = 1.0 / (k as f64);
+            for v in &mut up[l_off..l_off + k] {
+                *v = unif;
             }
         }
 
-        // Propagate to right child `r`
         let mut up_r_sum = 0.0f64;
-        let mut env_for_r = vec![0.0; k];
+        let mut env_for_r = [0.0f64; 64];
         for a in 0..k {
-            env_for_r[a] = up[u][a] * msg_l[a];
+            env_for_r[a] = up[u_off + a] * msg_l[a];
         }
         for b in 0..k {
             let mut acc = 0.0f64;
             for a in 0..k {
                 acc += env_for_r[a] * pr[a * k + b];
             }
-            up[r][b] = acc;
+            up[r_off + b] = acc;
             up_r_sum += acc;
         }
         if up_r_sum > 0.0 {
             let inv = 1.0 / up_r_sum;
-            for v in &mut up[r] {
+            for v in &mut up[r_off..r_off + k] {
                 *v *= inv;
             }
         } else {
-            for v in &mut up[r] {
-                *v = 1.0 / (k as f64);
+            let unif = 1.0 / (k as f64);
+            for v in &mut up[r_off..r_off + k] {
+                *v = unif;
             }
         }
 
@@ -934,34 +997,35 @@ fn eval_subtree_up_and_posteriors(
         k,
     );
 
-    // Combine marginal posteriors post[u][a] \propto up[u][a] * down[u][a]
-    let mut post = vec![vec![0.0; k]; n_nodes];
+    let mut post = vec![0.0f64; n_nodes * k];
     fn fill_post(
         u: usize,
         tree: &WorkingTree,
-        down: &[Vec<f64>],
-        up: &[Vec<f64>],
-        post: &mut [Vec<f64>],
+        down: &[f64],
+        up: &[f64],
+        post: &mut [f64],
         k: usize,
     ) {
         let nd = &tree.nodes[u];
         if nd.is_leaf {
             return;
         }
+        let u_off = u * k;
         let mut s = 0.0f64;
         for a in 0..k {
-            let p = up[u][a] * down[u][a];
-            post[u][a] = p;
+            let p = up[u_off + a] * down[u_off + a];
+            post[u_off + a] = p;
             s += p;
         }
         if s > 0.0 {
             let inv = 1.0 / s;
             for a in 0..k {
-                post[u][a] *= inv;
+                post[u_off + a] *= inv;
             }
         } else {
+            let unif = 1.0 / (k as f64);
             for a in 0..k {
-                post[u][a] = 1.0 / (k as f64);
+                post[u_off + a] = unif;
             }
         }
         fill_post(nd.left.unwrap(), tree, down, up, post, k);
@@ -984,7 +1048,6 @@ fn eval_patterns_log_likelihood(
     }
     let n_nodes = tree.nodes.len();
     let n_cls = classes.len();
-    // Precompute branch matrices [cls][node] for this tree
     let class_mats: Vec<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = classes
         .par_iter()
         .map(|cls| {
@@ -1003,13 +1066,13 @@ fn eval_patterns_log_likelihood(
     patterns
         .par_iter()
         .map(|pat| {
-            let mut cls_lns = Vec::with_capacity(n_cls);
+            let mut cls_lns = [0.0f64; 64];
             let mut max_v = f64::NEG_INFINITY;
             for (c_idx, cls) in classes.iter().enumerate() {
                 let res = eval_subtree_down(
                     tree,
                     tree.root,
-                    &pat.leaf_masks,
+                    &pat.leaf_bits,
                     &class_mats[c_idx].0,
                     &class_mats[c_idx].1,
                     &cls.pi,
@@ -1019,9 +1082,9 @@ fn eval_patterns_log_likelihood(
                 if v > max_v {
                     max_v = v;
                 }
-                cls_lns.push(v);
+                cls_lns[c_idx] = v;
             }
-            let sum_exp: f64 = cls_lns.iter().map(|&v| (v - max_v).exp()).sum();
+            let sum_exp: f64 = cls_lns[..n_cls].iter().map(|&v| (v - max_v).exp()).sum();
             pat.weight * (max_v + sum_exp.max(1e-300).ln())
         })
         .sum()
@@ -1095,9 +1158,21 @@ fn optimize_branch_lengths_ml(
     let n_cls = classes.len();
     let n_nodes = tree.nodes.len();
 
-    // Two coordinate-ascent passes over all tree edges using cached Inside/Outside endpoint messages
+    // Precompute parent links `parent_of[v] = Some((parent_u, is_left_child))` for O(depth) spine updates
+    let mut parent_of: Vec<Option<(usize, bool)>> = vec![None; n_nodes];
+    for (u, nd) in tree.nodes.iter().enumerate() {
+        if !nd.is_leaf {
+            if let Some(l) = nd.left {
+                parent_of[l] = Some((u, true));
+            }
+            if let Some(r) = nd.right {
+                parent_of[r] = Some((u, false));
+            }
+        }
+    }
+
+    // Two coordinate-ascent passes over all tree edges using incrementally maintained `down` tables
     for _pass in 0..2 {
-        // Compute current class matrices + down + up for every pattern in parallel!
         let mut ml_all = vec![vec![Vec::new(); n_nodes]; n_cls];
         let mut mr_all = vec![vec![Vec::new(); n_nodes]; n_cls];
         for c_idx in 0..n_cls {
@@ -1109,7 +1184,39 @@ fn optimize_branch_lengths_ml(
             }
         }
 
+        // Compute `down` + `log_scales` once per (pattern, class) at start of pass
+        let mut pat_states: Vec<Vec<SubtreeMessages>> = patterns
+            .par_iter()
+            .map(|pat| {
+                (0..n_cls)
+                    .map(|c_idx| {
+                        eval_subtree_down(
+                            tree,
+                            tree.root,
+                            &pat.leaf_bits,
+                            &ml_all[c_idx],
+                            &mr_all[c_idx],
+                            &classes[c_idx].pi,
+                            k,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+
         for &u in &internal_ids {
+            // Build root -> u path (`[(anc, go_left), ...]`) once per internal node `u`
+            let mut spine_up: Vec<usize> = Vec::new();
+            let mut path_steps: Vec<(usize, bool)> = Vec::new();
+            let mut cur_anc = u;
+            spine_up.push(cur_anc);
+            while let Some((par, is_l)) = parent_of[cur_anc] {
+                path_steps.push((par, is_l));
+                spine_up.push(par);
+                cur_anc = par;
+            }
+            path_steps.reverse(); // top-down from root to `u`
+
             for is_left in [true, false] {
                 let child = if is_left {
                     tree.nodes[u].left.unwrap()
@@ -1123,127 +1230,92 @@ fn optimize_branch_lengths_ml(
                 };
                 let p_sib_ref = if is_left { &mr_all } else { &ml_all };
 
-                // Cache `(env_parent[pat][cls][k], down_child[pat][cls][k], base_offset[pat][cls])`
-                // Note: updating ONLY edge (u -> child) changes nothing about `down[child]` or `env_parent`!
-                let edge_pat_data: Vec<Vec<(Vec<f64>, Vec<f64>, f64)>> = patterns
+                let edge_pat_data: Vec<Vec<([f64; 64], [f64; 64], f64)>> = pat_states
                     .par_iter()
-                    .map(|pat| {
+                    .map(|cls_states| {
                         let mut per_cls = Vec::with_capacity(n_cls);
                         for c_idx in 0..n_cls {
-                            let down_res = eval_subtree_down(
-                                tree,
-                                tree.root,
-                                &pat.leaf_masks,
-                                &ml_all[c_idx],
-                                &mr_all[c_idx],
-                                &classes[c_idx].pi,
-                                k,
-                            );
-                            // Need up[u] cleanly
-                            let mut up = vec![vec![0.0; k]; n_nodes];
-                            up[tree.root].copy_from_slice(&classes[c_idx].pi);
-                            // Lightweight top-down fill down to u (or full subtree up)
-                            fn fill_up_to(
-                                cur: usize,
-                                target: usize,
-                                tree: &WorkingTree,
-                                ml: &[Vec<f64>],
-                                mr: &[Vec<f64>],
-                                down: &[Vec<f64>],
-                                up: &mut [Vec<f64>],
-                                k: usize,
-                            ) -> bool {
-                                if cur == target {
-                                    return true;
-                                }
-                                let nd = &tree.nodes[cur];
-                                if nd.is_leaf {
-                                    return false;
-                                }
-                                let l = nd.left.unwrap();
-                                let r = nd.right.unwrap();
-                                let in_l = tree.nodes[l].desc_leaves.contains(
-                                    &tree.nodes[target].desc_leaves[0],
-                                );
-                                let (next_c, other_c, p_next, p_other) = if in_l {
-                                    (l, r, &ml[cur], &mr[cur])
+                            let st = &cls_states[c_idx];
+                            let mut up_cur = [0.0f64; 64];
+                            up_cur[..k].copy_from_slice(&classes[c_idx].pi);
+
+                            // Propagate `up` only along the root -> u path (O(depth) nodes!)
+                            for &(anc, go_left) in &path_steps {
+                                let l = tree.nodes[anc].left.unwrap();
+                                let r = tree.nodes[anc].right.unwrap();
+                                let (other_c, p_next, p_other) = if go_left {
+                                    (r, &ml_all[c_idx][anc], &mr_all[c_idx][anc])
                                 } else {
-                                    (r, l, &mr[cur], &ml[cur])
+                                    (l, &mr_all[c_idx][anc], &ml_all[c_idx][anc])
                                 };
-                                let mut s_up = 0.0f64;
-                                let mut env = vec![0.0; k];
+                                let o_off = other_c * k;
+                                let mut env = [0.0f64; 64];
                                 for a in 0..k {
                                     let row_o = &p_other[a * k..(a + 1) * k];
                                     let mut msg_o = 0.0f64;
                                     for b in 0..k {
-                                        msg_o += row_o[b] * down[other_c][b];
+                                        msg_o += row_o[b] * st.down[o_off + b];
                                     }
-                                    env[a] = up[cur][a] * msg_o;
+                                    env[a] = up_cur[a] * msg_o;
                                 }
+                                let mut up_nxt = [0.0f64; 64];
+                                let mut s_up = 0.0f64;
                                 for b in 0..k {
                                     let mut acc = 0.0f64;
                                     for a in 0..k {
                                         acc += env[a] * p_next[a * k + b];
                                     }
-                                    up[next_c][b] = acc;
+                                    up_nxt[b] = acc;
                                     s_up += acc;
                                 }
                                 if s_up > 0.0 {
                                     let inv = 1.0 / s_up;
-                                    for v in &mut up[next_c] {
+                                    for v in &mut up_nxt[..k] {
                                         *v *= inv;
                                     }
                                 }
-                                fill_up_to(next_c, target, tree, ml, mr, down, up, k)
+                                up_cur = up_nxt;
                             }
-                            let _ = fill_up_to(
-                                tree.root,
-                                u,
-                                tree,
-                                &ml_all[c_idx],
-                                &mr_all[c_idx],
-                                &down_res.down,
-                                &mut up,
-                                k,
-                            );
 
-                            // env_u[a] = up[u][a] * (P_sib * down[sib])[a]
                             let psib = &p_sib_ref[c_idx][u];
-                            let mut env_u = vec![0.0f64; k];
+                            let sib_off = sib * k;
+                            let mut env_u = [0.0f64; 64];
                             let mut env_sum = 0.0f64;
                             for a in 0..k {
                                 let row_s = &psib[a * k..(a + 1) * k];
                                 let mut ms = 0.0f64;
                                 for b in 0..k {
-                                    ms += row_s[b] * down_res.down[sib][b];
+                                    ms += row_s[b] * st.down[sib_off + b];
                                 }
-                                env_u[a] = up[u][a] * ms;
+                                env_u[a] = up_cur[a] * ms;
                                 env_sum += env_u[a];
                             }
                             if env_sum > 0.0 {
                                 let inv = 1.0 / env_sum;
-                                for v in &mut env_u {
+                                for v in &mut env_u[..k] {
                                     *v *= inv;
                                 }
                             }
                             let ln_cls_w = classes[c_idx].weight.max(1e-300).ln();
-                            // Exact branch-length-invariant scalar offset relative to current matrix
                             let mut cur_dot = 0.0f64;
                             let p_cur = if is_left {
                                 &ml_all[c_idx][u]
                             } else {
                                 &mr_all[c_idx][u]
                             };
+                            let c_off = child * k;
+                            let mut d_child = [0.0f64; 64];
+                            d_child[..k].copy_from_slice(&st.down[c_off..c_off + k]);
                             for a in 0..k {
                                 let mut s_y = 0.0f64;
                                 let row = &p_cur[a * k..(a + 1) * k];
                                 for b in 0..k {
-                                    s_y += row[b] * down_res.down[child][b];
+                                    s_y += row[b] * d_child[b];
                                 }
                                 cur_dot += env_u[a] * s_y;
                             }
-                            let offset = ln_cls_w + down_res.ln_like - cur_dot.max(1e-300).ln();
-                            per_cls.push((env_u, down_res.down[child].clone(), offset));
+                            let offset = ln_cls_w + st.ln_like - cur_dot.max(1e-300).ln();
+                            per_cls.push((env_u, d_child, offset));
                         }
                         per_cls
                     })
@@ -1261,11 +1333,11 @@ fn optimize_branch_lengths_ml(
                     let cand_mats: Vec<Vec<f64>> = (0..n_cls)
                         .map(|c_idx| classes[c_idx].q_or_rates.trans_matrix(cand_t, pi_emp, gc))
                         .collect();
-                    let ll: f64 = edge_pat_data
+                    edge_pat_data
                         .par_iter()
                         .zip(patterns.par_iter())
                         .map(|(per_cls, pat)| {
-                            let mut vals = Vec::with_capacity(n_cls);
+                            let mut vals = [0.0f64; 64];
                             let mut max_v = f64::NEG_INFINITY;
                             for c_idx in 0..n_cls {
                                 let (ref env_u, ref d_c, offset) = per_cls[c_idx];
@@ -1283,13 +1355,12 @@ fn optimize_branch_lengths_ml(
                                 if v > max_v {
                                     max_v = v;
                                 }
-                                vals.push(v);
+                                vals[c_idx] = v;
                             }
-                            let s_exp: f64 = vals.iter().map(|&v| (v - max_v).exp()).sum();
+                            let s_exp: f64 = vals[..n_cls].iter().map(|&v| (v - max_v).exp()).sum();
                             pat.weight * (max_v + s_exp.max(1e-300).ln())
                         })
-                        .sum();
-                    ll
+                        .sum()
                 });
 
                 if is_left {
@@ -1303,6 +1374,35 @@ fn optimize_branch_lengths_ml(
                         mr_all[c_idx][u] = classes[c_idx].q_or_rates.trans_matrix(best_t, pi_emp, gc);
                     }
                 }
+
+                // Incrementally refresh `down`, `log_scales`, and `ln_like` ONLY along `u -> root` spine!
+                pat_states.par_chunks_mut(1).for_each(|chunk| {
+                    let cls_states = &mut chunk[0];
+                    for c_idx in 0..n_cls {
+                        let st = &mut cls_states[c_idx];
+                        for &w in &spine_up {
+                            let wl = tree.nodes[w].left.unwrap();
+                            let wr = tree.nodes[w].right.unwrap();
+                            recompute_internal_down_node(
+                                w,
+                                wl,
+                                wr,
+                                &ml_all[c_idx][w],
+                                &mr_all[c_idx][w],
+                                &mut st.down,
+                                &mut st.log_scales,
+                                k,
+                            );
+                        }
+                        st.ln_like = compute_root_ln_like(
+                            tree.root,
+                            &st.down,
+                            &st.log_scales,
+                            &classes[c_idx].pi,
+                            k,
+                        );
+                    }
+                });
             }
         }
     }
@@ -1327,6 +1427,7 @@ pub fn reconstruct_ancestors(
     arch: &HierarchicalArchive,
     opts: &AncestorsOptions,
 ) -> Result<Vec<ComponentAncestorsReport>, String> {
+    arch.validate()?;
     let gc = if arch.mito_tga_trp {
         GeneticCode::mitochondrial_tga_trp()
     } else {
@@ -1335,9 +1436,11 @@ pub fn reconstruct_ancestors(
     let step = token_step(arch.mode);
     let syms = alphabet_labels(arch.mode, &gc);
     let k = syms.len();
+    let all_ones = (1u64 << k) - 1;
     let gap_tok = if arch.mode == SeqMode::Codon { "---" } else { "-" };
     let miss_tok = if arch.mode == SeqMode::Codon { "..." } else { "." };
 
+    let seq_map: HashMap<usize, &ArchSeq> = arch.seqs.iter().map(|s| (s.seq_id, s)).collect();
     let mut reports = Vec::new();
     for comp in &arch.components {
         if let Some(target_cid) = opts.component_id {
@@ -1350,12 +1453,10 @@ pub fn reconstruct_ancestors(
             continue;
         }
 
-        let seq_map: HashMap<usize, &ArchSeq> =
-            arch.seqs.iter().map(|s| (s.seq_id, s)).collect();
         let comp_seqs: Vec<&ArchSeq> = comp.seq_ids.iter().map(|id| seq_map[id]).collect();
 
         // 1. Build original archive descendant sets so CladeLocalFine owners remap cleanly onto any --tree
-        let orig_tree = build_working_tree_from_archive(comp, &comp_seqs);
+        let orig_tree = build_working_tree_from_archive(comp, &comp_seqs)?;
         let mut tree = if let Some(ref nwk) = opts.fixed_tree_newick {
             parse_fixed_working_tree(nwk, &comp_seqs)?
         } else {
@@ -1369,7 +1470,11 @@ pub fn reconstruct_ancestors(
                 orig_owner_to_new_owner
                     .entry(blk.owner_node_id)
                     .or_insert_with(|| {
-                        let target_leaves = &orig_tree.nodes[blk.owner_node_id].desc_leaves;
+                        let Some(&orig_idx) = orig_tree.orig_id_to_idx.get(&blk.owner_node_id)
+                        else {
+                            return tree.root;
+                        };
+                        let target_leaves = &orig_tree.nodes[orig_idx].desc_leaves;
                         // Find smallest node in `tree` containing all `target_leaves`
                         let mut best_u = tree.root;
                         let mut best_sz = usize::MAX;
@@ -1389,8 +1494,8 @@ pub fn reconstruct_ancestors(
             }
         }
 
-        // 2. Materialize per-column leaf observation masks & scale metadata
-        let mut col_masks: Vec<Vec<(bool, Vec<f64>)>> = Vec::with_capacity(comp.num_columns);
+        // 2. Materialize compact per-column leaf observation bitmasks (`num_columns * m` u64s) & scale metadata
+        let mut col_masks: Vec<u64> = Vec::with_capacity(comp.num_columns * m);
         let mut col_scales: Vec<ColumnScale> = Vec::with_capacity(comp.num_columns);
         let mut col_owners: Vec<usize> = Vec::with_capacity(comp.num_columns);
 
@@ -1408,17 +1513,15 @@ pub fn reconstruct_ancestors(
                 ColumnScale::LineagePrivate => blk.owner_node_id,
             };
             for off in 0..blk.col_len {
-                let mut col = Vec::with_capacity(m);
                 for t in 0..m {
                     if let Some((sid, st)) = present_start[t] {
-                        let raw = &seq_map[&sid].raw_seq.as_bytes();
+                        let raw = seq_map[&sid].raw_seq.as_bytes();
                         let a = (st + off) * step;
-                        col.push(encode_token_mask(&raw[a..a + step], arch.mode, &gc));
+                        col_masks.push(encode_token_bits(&raw[a..a + step], arch.mode, &gc));
                     } else {
-                        col.push((true, vec![1.0; k]));
+                        col_masks.push(0);
                     }
                 }
-                col_masks.push(col);
                 col_scales.push(blk.scale);
                 col_owners.push(mapped_owner);
             }
@@ -1427,7 +1530,7 @@ pub fn reconstruct_ancestors(
         // 3. Empirical frequencies & ML branch-length refinement over GlobalFine cores
         let pi_emp = estimate_empirical_pi(&col_masks, arch.mode, &gc);
         let mut syn_ratio = 2.0f64;
-        let global_patterns = compress_global_patterns(&col_masks, &col_scales, k);
+        let global_patterns = compress_global_patterns(&col_masks, m, &col_scales, k);
 
         let log_likelihood = if opts.optimize_branch_lengths && !global_patterns.is_empty() {
             optimize_branch_lengths_ml(
@@ -1506,18 +1609,18 @@ pub fn reconstruct_ancestors(
                         .collect();
                 }
 
-                let col = &col_masks[c_idx];
+                let col = &col_masks[c_idx * m..(c_idx + 1) * m];
                 // Compute Fitch non-gap presence within owning subtree
                 let mut fitch_present = vec![false; n_nodes];
                 fn fill_fitch(
                     u: usize,
                     tree: &WorkingTree,
-                    col: &[(bool, Vec<f64>)],
+                    col: &[u64],
                     fitch_present: &mut [bool],
                 ) -> (bool, bool) {
                     let nd = &tree.nodes[u];
                     if nd.is_leaf {
-                        let p = !col[nd.local_seq_idx.unwrap()].0;
+                        let p = col[nd.local_seq_idx.unwrap()] != 0;
                         fitch_present[u] = p;
                         return (p, !p);
                     }
@@ -1530,7 +1633,6 @@ pub fn reconstruct_ancestors(
                     } else if can_g && !can_p {
                         false
                     } else {
-                        // Ambiguous at subtree root / tie -> present if both have support or present beats gap
                         lp || rp
                     };
                     fitch_present[u] = p_here;
@@ -1538,21 +1640,20 @@ pub fn reconstruct_ancestors(
                 }
                 let _ = fill_fitch(owner, &tree, col, &mut fitch_present);
 
-                let ones = vec![1.0; k];
-                let leaf_masks: Vec<Vec<f64>> = col
+                let leaf_bits: Vec<u64> = col
                     .iter()
-                    .map(|(is_gap, msk)| if *is_gap { ones.clone() } else { msk.clone() })
+                    .map(|&b| if b == 0 { all_ones } else { b })
                     .collect();
 
                 // Evaluate all mixture classes on subtree rooted at `owner`
                 let mut cls_downs = Vec::with_capacity(n_cls);
-                let mut cls_lns = Vec::with_capacity(n_cls);
+                let mut cls_lns = [0.0f64; 64];
                 let mut max_ln = f64::NEG_INFINITY;
                 for c in 0..n_cls {
                     let d_res = eval_subtree_down(
                         &tree,
                         owner,
-                        &leaf_masks,
+                        &leaf_bits,
                         &class_mats[c].0,
                         &class_mats[c].1,
                         &classes[c].pi,
@@ -1562,12 +1663,12 @@ pub fn reconstruct_ancestors(
                     if v > max_ln {
                         max_ln = v;
                     }
-                    cls_lns.push(v);
+                    cls_lns[c] = v;
                     cls_downs.push(d_res);
                 }
 
                 // Class posterior P(class = c | X_c)
-                let mut cls_post = vec![0.0f64; n_cls];
+                let mut cls_post = [0.0f64; 64];
                 let mut sum_exp = 0.0f64;
                 for c in 0..n_cls {
                     let e = (cls_lns[c] - max_ln).exp();
@@ -1575,12 +1676,12 @@ pub fn reconstruct_ancestors(
                     sum_exp += e;
                 }
                 let inv_se = 1.0 / sum_exp.max(1e-300);
-                for v in &mut cls_post {
+                for v in &mut cls_post[..n_cls] {
                     *v *= inv_se;
                 }
 
                 // Accumulate marginal node posteriors across classes weighted by P(class = c | X_c)
-                let mut node_marg = vec![vec![0.0f64; k]; n_nodes];
+                let mut node_marg = vec![0.0f64; n_nodes * k];
                 for c in 0..n_cls {
                     if cls_post[c] < 1e-9 {
                         continue;
@@ -1597,8 +1698,9 @@ pub fn reconstruct_ancestors(
                     let w = cls_post[c];
                     for &u in &internal_nodes {
                         if in_subtree[owner][u] && fitch_present[u] {
+                            let u_off = u * k;
                             for a in 0..k {
-                                node_marg[u][a] += w * node_posts[u][a];
+                                node_marg[u_off + a] += w * node_posts[u_off + a];
                             }
                         }
                     }
@@ -1631,7 +1733,7 @@ pub fn reconstruct_ancestors(
                                 probs: Vec::new(),
                             };
                         }
-                        let dist = &mut node_marg[u];
+                        let dist = &mut node_marg[u * k..(u + 1) * k];
                         let s: f64 = dist.iter().sum();
                         let inv = if s > 0.0 { 1.0 / s } else { 1.0 };
                         let mut best_a = 0usize;
@@ -1665,18 +1767,26 @@ pub fn reconstruct_ancestors(
             })
             .collect();
 
-        // 5. Transpose into per-node AncestralNodeReport
-        let mut node_reports = Vec::with_capacity(internal_nodes.len());
-        for (idx_in_internal, &u) in internal_nodes.iter().enumerate() {
-            let mut sites = Vec::with_capacity(comp.num_columns);
+        // 5. Transpose into per-node AncestralNodeReport by moving (zero clones!)
+        let n_int = internal_nodes.len();
+        let mut sites_by_int: Vec<Vec<AncestralSiteProfile>> = (0..n_int)
+            .map(|_| Vec::with_capacity(comp.num_columns))
+            .collect();
+        for col_vec in col_results {
+            for (idx_in_internal, sp) in col_vec.into_iter().enumerate() {
+                sites_by_int[idx_in_internal].push(sp);
+            }
+        }
+
+        let mut node_reports = Vec::with_capacity(n_int);
+        for (sites, &u) in sites_by_int.into_iter().zip(internal_nodes.iter()) {
             let mut map_seq = String::with_capacity(comp.num_columns * step);
             let mut map_core = String::with_capacity(comp.num_global_fine_cols * step);
             let mut sum_p = 0.0f64;
             let mut sum_h = 0.0f64;
             let mut n_pres = 0usize;
 
-            for c_idx in 0..comp.num_columns {
-                let sp = &col_results[c_idx][idx_in_internal];
+            for sp in &sites {
                 map_seq.push_str(&sp.map_state);
                 if sp.scale == ColumnScale::GlobalFine {
                     map_core.push_str(&sp.map_state);
@@ -1686,7 +1796,6 @@ pub fn reconstruct_ancestors(
                     sum_h += sp.entropy_bits;
                     n_pres += 1;
                 }
-                sites.push(sp.clone());
             }
 
             let desc_leaves: Vec<String> = tree.nodes[u]
@@ -1696,7 +1805,7 @@ pub fn reconstruct_ancestors(
                 .collect();
 
             node_reports.push(AncestralNodeReport {
-                node_id: u,
+                node_id: tree.nodes[u].orig_node_id,
                 label: tree.nodes[u].label.clone(),
                 descendant_leaves: desc_leaves,
                 map_sequence: map_seq,
@@ -1737,7 +1846,7 @@ pub fn reconstruct_ancestors(
                             }
                         }
                     } else if arch.mode == SeqMode::Codon {
-                        for chunk in slice.chunks_exact(3) {
+                        for chunk in slice.as_chunks::<3>().0 {
                             if let (Some(m0), Some(m1), Some(m2)) = (
                                 byte_to_nt_mask(chunk[0]),
                                 byte_to_nt_mask(chunk[1]),
@@ -1769,10 +1878,15 @@ pub fn reconstruct_ancestors(
 
             let (l_len, l_hyd, l_chg) = summarize_ivs(&hb.left_intervals);
             let (r_len, r_hyd, r_chg) = summarize_ivs(&hb.right_intervals);
+            let split_label = orig_tree
+                .orig_id_to_idx
+                .get(&hb.split_node_id)
+                .map(|&idx| orig_tree.nodes[idx].label.clone())
+                .unwrap_or_default();
             bubble_profiles.push(AncestralBubbleProfile {
                 bubble_idx: bidx,
                 split_node_id: hb.split_node_id,
-                split_label: orig_tree.nodes[hb.split_node_id].label.clone(),
+                split_label,
                 left_clade_size: hb.left_clade_size,
                 right_clade_size: hb.right_clade_size,
                 left_mean_len: l_len,

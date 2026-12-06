@@ -60,15 +60,36 @@ fn parse_region_spec(s: &str) -> Result<(String, usize, usize), String> {
     Ok((seq_name.to_string(), a, b))
 }
 
+fn require_flag_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    *i += 1;
+    match args.get(*i) {
+        Some(v) if !v.is_empty() => v.as_str(),
+        _ => {
+            eprintln!("Missing value for {flag}");
+            process::exit(1);
+        }
+    }
+}
+
+fn parse_threads_arg(val: &str, flag: &str) -> usize {
+    match val.parse::<usize>() {
+        Ok(t) if t >= 1 => t,
+        _ => {
+            eprintln!("Invalid {flag} '{val}': expected integer >= 1");
+            process::exit(1);
+        }
+    }
+}
+
 fn cmd_convert(args: &[String]) {
     let mut in_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        match flag {
             "-o" | "--output" => {
-                i += 1;
-                out_path = args.get(i).cloned();
+                out_path = Some(require_flag_val(args, &mut i, flag).to_string());
             }
             "-h" | "--help" => {
                 print_usage();
@@ -115,32 +136,23 @@ fn cmd_subset(args: &[String]) {
     let mut spec = SubsetSpec::default();
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        match flag {
             "-o" | "--output" => {
-                i += 1;
-                out_path = args.get(i).cloned();
+                out_path = Some(require_flag_val(args, &mut i, flag).to_string());
             }
             "--component" => {
-                i += 1;
-                let v = args.get(i).unwrap_or_else(|| {
-                    eprintln!("Missing value for --component");
-                    process::exit(1);
-                });
+                let v = require_flag_val(args, &mut i, flag);
                 spec.component_id = Some(v.parse::<usize>().unwrap_or_else(|e| {
                     eprintln!("Invalid --component '{v}': {e}");
                     process::exit(1);
                 }));
             }
             "--clade" => {
-                i += 1;
-                spec.clade = args.get(i).cloned();
+                spec.clade = Some(require_flag_val(args, &mut i, flag).to_string());
             }
             "--taxa" => {
-                i += 1;
-                let v = args.get(i).unwrap_or_else(|| {
-                    eprintln!("Missing value for --taxa");
-                    process::exit(1);
-                });
+                let v = require_flag_val(args, &mut i, flag);
                 spec.taxa = Some(
                     v.split(',')
                         .map(str::trim)
@@ -150,19 +162,14 @@ fn cmd_subset(args: &[String]) {
                 );
             }
             "--region" => {
-                i += 1;
-                let v = args.get(i).unwrap_or_else(|| {
-                    eprintln!("Missing value for --region");
-                    process::exit(1);
-                });
+                let v = require_flag_val(args, &mut i, flag);
                 spec.region = Some(parse_region_spec(v).unwrap_or_else(|e| {
                     eprintln!("{e}");
                     process::exit(1);
                 }));
             }
             "--scale" => {
-                i += 1;
-                let v = args.get(i).map(|s| s.as_str()).unwrap_or("");
+                let v = require_flag_val(args, &mut i, flag);
                 match v {
                     "all" => spec.global_core_only = false,
                     "global-core" => spec.global_core_only = true,
@@ -233,34 +240,29 @@ fn cmd_ancestors(args: &[String]) {
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        match flag {
             "-o" | "--output" => {
-                i += 1;
-                out_fa = args.get(i).cloned();
+                out_fa = Some(require_flag_val(args, &mut i, flag).to_string());
             }
             "--profiles" | "--tsv" => {
-                i += 1;
-                out_tsv = args.get(i).cloned();
+                out_tsv = Some(require_flag_val(args, &mut i, flag).to_string());
             }
             "-j" | "--json" => {
-                i += 1;
-                out_json = args.get(i).cloned();
+                out_json = Some(require_flag_val(args, &mut i, flag).to_string());
             }
             "--tree" => {
-                i += 1;
-                tree_path = args.get(i).cloned();
+                tree_path = Some(require_flag_val(args, &mut i, flag).to_string());
             }
             "--component" => {
-                i += 1;
-                let v = args.get(i).unwrap_or_else(|| process::exit(1));
+                let v = require_flag_val(args, &mut i, flag);
                 comp_id = Some(v.parse::<usize>().unwrap_or_else(|e| {
                     eprintln!("Invalid --component '{v}': {e}");
                     process::exit(1);
                 }));
             }
             "--scale" => {
-                i += 1;
-                let v = args.get(i).map(|s| s.as_str()).unwrap_or("");
+                let v = require_flag_val(args, &mut i, flag);
                 match v {
                     "all" => global_core_only = false,
                     "global-core" => global_core_only = true,
@@ -274,10 +276,8 @@ fn cmd_ancestors(args: &[String]) {
                 no_opt_bl = true;
             }
             "-T" | "--threads" => {
-                i += 1;
-                if let Some(t) = args.get(i) {
-                    threads = t.parse::<usize>().ok();
-                }
+                let t = require_flag_val(args, &mut i, flag);
+                threads = Some(parse_threads_arg(t, flag));
             }
             "-h" | "--help" => {
                 print_usage();
@@ -430,70 +430,59 @@ fn main() {
 
     let mut i = 1usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        match flag {
             "-h" | "--help" => {
                 print_usage();
                 return;
             }
             "-o" | "--output" => {
-                i += 1;
-                out_path = args.get(i).cloned();
+                out_path = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "--hnex" => {
-                i += 1;
-                out_hnex = args.get(i).cloned();
+                out_hnex = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "--hdb" => {
-                i += 1;
-                out_hdb = args.get(i).cloned();
+                out_hdb = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "-j" | "--json" => {
-                i += 1;
-                out_json = args.get(i).cloned();
+                out_json = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "--ancestors" => {
                 run_ancestors = true;
             }
             "--anc-fasta" => {
-                i += 1;
                 run_ancestors = true;
-                anc_fasta_path = args.get(i).cloned();
+                anc_fasta_path = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "--anc-profiles" => {
-                i += 1;
                 run_ancestors = true;
-                anc_profiles_path = args.get(i).cloned();
+                anc_profiles_path = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "--anc-json" => {
-                i += 1;
                 run_ancestors = true;
-                anc_json_path = args.get(i).cloned();
+                anc_json_path = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "--tree" => {
-                i += 1;
-                fixed_tree_path = args.get(i).cloned();
+                fixed_tree_path = Some(require_flag_val(&args, &mut i, flag).to_string());
             }
             "--mode" => {
-                i += 1;
-                if let Some(m) = args.get(i) {
-                    mode_opt = match m.to_ascii_lowercase().as_str() {
-                        "auto" => None,
-                        "codon" => Some(SeqMode::Codon),
-                        "protein" | "aa" => Some(SeqMode::Protein),
-                        "dna" | "nt" => Some(SeqMode::Dna),
-                        "hybrid" | "exon-intron" | "codon+dna" => Some(SeqMode::Hybrid),
-                        other => {
-                            eprintln!("Unknown mode '{}'. Expected auto|codon|protein|dna|hybrid.", other);
-                            process::exit(1);
-                        }
-                    };
-                }
+                let m = require_flag_val(&args, &mut i, flag);
+                mode_opt = match m.to_ascii_lowercase().as_str() {
+                    "auto" => None,
+                    "codon" => Some(SeqMode::Codon),
+                    "protein" | "aa" => Some(SeqMode::Protein),
+                    "dna" | "nt" => Some(SeqMode::Dna),
+                    "hybrid" | "exon-intron" | "codon+dna" => Some(SeqMode::Hybrid),
+                    other => {
+                        eprintln!("Unknown mode '{}'. Expected auto|codon|protein|dna|hybrid.", other);
+                        process::exit(1);
+                    }
+                };
             }
             "-T" | "--threads" => {
-                i += 1;
-                if let Some(t) = args.get(i) {
-                    threads = t.parse::<usize>().ok();
-                }
+                let t = require_flag_val(&args, &mut i, flag);
+                threads = Some(parse_threads_arg(t, flag));
             }
             "--eval-ref" => {
                 eval_ref = true;
@@ -595,16 +584,27 @@ fn main() {
         }
     }
 
-    if eval_ref && ledger.components.len() == 1 {
-        if let Some((prec, rec, f1, tc)) = evaluate_against_reference_msa(
-            &ref_aligned,
-            &ledger.components[0].aligned_fasta,
-            ledger.mode,
-            &ledger.components[0].frameshifts_repaired,
-        ) {
+    if eval_ref {
+        if ledger.components.len() == 1 {
+            if let Some((prec, rec, f1, tc)) = evaluate_against_reference_msa(
+                &ref_aligned,
+                &ledger.components[0].aligned_fasta,
+                ledger.mode,
+                &ledger.components[0].frameshifts_repaired,
+            ) {
+                eprintln!(
+                    "  [Reference MSA Audit (blind from unaligned)] Pair Precision={:.4} | Recall={:.4} | F1={:.4} | Exact Column TC={:.4}",
+                    prec, rec, f1, tc
+                );
+            } else {
+                eprintln!(
+                    "  [Reference MSA Audit] Skipped: input did not contain an aligned reference matrix matching all component sequences."
+                );
+            }
+        } else {
             eprintln!(
-                "  [Reference MSA Audit (blind from unaligned)] Pair Precision={:.4} | Recall={:.4} | F1={:.4} | Exact Column TC={:.4}",
-                prec, rec, f1, tc
+                "  [Reference MSA Audit] Skipped: cohort partitioned into {} independent homology components (--eval-ref requires a single-component cohort).",
+                ledger.components.len()
             );
         }
     }
@@ -613,7 +613,7 @@ fn main() {
     let need_arch = out_hnex.is_some()
         || out_hdb.is_some()
         || run_ancestors
-        || out_path.as_deref().map_or(false, |p| {
+        || out_path.as_deref().is_some_and(|p| {
             let low = p.to_ascii_lowercase();
             low.ends_with(".hnex")
                 || low.ends_with(".snex")

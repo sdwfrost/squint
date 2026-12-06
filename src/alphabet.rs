@@ -1,12 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Alphabetical 20 amino acid order (`ACDEFGHIKLMNPQRSTVWY`).
-pub const AA_CHARS: [u8; 20] = [
-    b'A', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'K', b'L',
-    b'M', b'N', b'P', b'Q', b'R', b'S', b'T', b'V', b'W', b'Y',
-];
+pub const AA_CHARS: [u8; 20] = *b"ACDEFGHIKLMNPQRSTVWY";
 
-pub const NT_CHARS: [u8; 4] = [b'A', b'C', b'G', b'T'];
+pub const NT_CHARS: [u8; 4] = *b"ACGT";
 
 /// Six biophysical classes (Dayhoff / PRIME-inspired):
 /// 0: Aliphatic/Hydrophobic (A, V, I, L, M)
@@ -309,10 +306,7 @@ impl GeneticCode {
                 let u = b.to_ascii_uppercase();
                 if u.is_ascii_alphabetic() {
                     total_alpha += 1;
-                    if !matches!(
-                        u,
-                        b'A' | b'C' | b'G' | b'T' | b'U' | b'N' | b'R' | b'Y' | b'S' | b'W' | b'K' | b'M'
-                    ) {
+                    if byte_to_nt_mask(u).is_none() {
                         non_dna_aa += 1;
                     }
                 }
@@ -449,7 +443,7 @@ pub struct EncodedSeq {
     pub nt_tokens: Vec<u8>,
     pub nt_masks: Vec<u8>,
     pub nt_raw_chars: Vec<u8>,
-    pub token_strings: Vec<String>,
+    pub token_ascii: Vec<u8>,
     pub has_unambiguous_internal_stop: bool,
 }
 
@@ -466,13 +460,25 @@ impl EncodedSeq {
         self.tokens.is_empty()
     }
 
+    #[inline]
+    pub fn token_str(&self, pos: usize) -> &str {
+        let step = if self.mode == SeqMode::Codon { 3 } else { 1 };
+        let start = pos * step;
+        std::str::from_utf8(&self.token_ascii[start..start + step]).unwrap()
+    }
+
+    #[inline]
+    pub fn concat_tokens(&self) -> String {
+        String::from_utf8(self.token_ascii.clone()).unwrap()
+    }
+
     pub fn from_raw(raw: &RawSeq, mode: SeqMode, gc: &GeneticCode) -> Self {
         match mode {
             SeqMode::Protein => {
                 let mut tokens = Vec::with_capacity(raw.raw_bytes.len());
                 let mut ambig_masks = Vec::with_capacity(raw.raw_bytes.len());
                 let mut sym_proj = Vec::with_capacity(raw.raw_bytes.len());
-                let mut token_strings = Vec::with_capacity(raw.raw_bytes.len());
+                let mut token_ascii = Vec::with_capacity(raw.raw_bytes.len());
                 let mut has_ambig = false;
                 let mut non_ambig_len = 0usize;
                 for &b in &raw.raw_bytes {
@@ -490,7 +496,7 @@ impl EncodedSeq {
                             sym_proj.push(255);
                             has_ambig = true;
                         }
-                        token_strings.push((b.to_ascii_uppercase() as char).to_string());
+                        token_ascii.push(b.to_ascii_uppercase());
                     }
                 }
                 Self {
@@ -505,7 +511,7 @@ impl EncodedSeq {
                     nt_tokens: Vec::new(),
                     nt_masks: Vec::new(),
                     nt_raw_chars: Vec::new(),
-                    token_strings,
+                    token_ascii,
                     has_unambiguous_internal_stop: false,
                 }
             }
@@ -515,7 +521,6 @@ impl EncodedSeq {
                 let mut sym_proj = Vec::with_capacity(raw.raw_bytes.len());
                 let mut nt_masks = Vec::with_capacity(raw.raw_bytes.len());
                 let mut nt_raw_chars = Vec::with_capacity(raw.raw_bytes.len());
-                let mut token_strings = Vec::with_capacity(raw.raw_bytes.len());
                 let mut has_ambig = false;
                 let mut non_ambig_len = 0usize;
                 for &b in &raw.raw_bytes {
@@ -533,10 +538,10 @@ impl EncodedSeq {
                         }
                         nt_masks.push(m);
                         nt_raw_chars.push(ch);
-                        token_strings.push((ch as char).to_string());
                     }
                 }
                 let nt_tokens = tokens.clone();
+                let token_ascii = nt_raw_chars.clone();
                 Self {
                     id: raw.id.clone(),
                     mode,
@@ -549,7 +554,7 @@ impl EncodedSeq {
                     nt_tokens,
                     nt_masks,
                     nt_raw_chars,
-                    token_strings,
+                    token_ascii,
                     has_unambiguous_internal_stop: false,
                 }
             }
@@ -576,10 +581,10 @@ impl EncodedSeq {
                     }
                 }
                 let n_codons = nt_tokens.len() / 3;
+                let token_ascii = nt_raw_chars[..3 * n_codons].to_vec();
                 let mut tokens = Vec::with_capacity(n_codons);
                 let mut ambig_masks = Vec::with_capacity(n_codons);
                 let mut sym_proj = Vec::with_capacity(n_codons);
-                let mut token_strings = Vec::with_capacity(n_codons);
                 let mut has_unambiguous_internal_stop = false;
                 let mut has_ambig = false;
                 let mut non_ambig_len = 0usize;
@@ -587,12 +592,6 @@ impl EncodedSeq {
                     let m0 = nt_masks[3 * c];
                     let m1 = nt_masks[3 * c + 1];
                     let m2 = nt_masks[3 * c + 2];
-                    let s_raw = String::from_utf8(vec![
-                        nt_raw_chars[3 * c],
-                        nt_raw_chars[3 * c + 1],
-                        nt_raw_chars[3 * c + 2],
-                    ])
-                    .unwrap();
                     let smask = gc.resolve_masks_to_sense_mask(m0, m1, m2);
                     if smask != 0 {
                         let s = smask.trailing_zeros() as u8;
@@ -608,7 +607,6 @@ impl EncodedSeq {
                         } else {
                             sym_proj.push(255);
                         }
-                        token_strings.push(s_raw);
                     } else {
                         has_unambiguous_internal_stop = true;
                         let trip = (nt_tokens[3 * c] << 4)
@@ -623,7 +621,6 @@ impl EncodedSeq {
                         ambig_masks.push(1u64 << fallback_sense);
                         sym_proj.push(gc.sense_to_aa[fallback_sense as usize]);
                         non_ambig_len += 1;
-                        token_strings.push(s_raw);
                     }
                 }
                 Self {
@@ -638,7 +635,7 @@ impl EncodedSeq {
                     nt_tokens,
                     nt_masks,
                     nt_raw_chars,
-                    token_strings,
+                    token_ascii,
                     has_unambiguous_internal_stop,
                 }
             }
@@ -654,12 +651,7 @@ pub fn detect_seq_mode(seqs: &[RawSeq], gc: &GeneticCode) -> SeqMode {
             let u = b.to_ascii_uppercase();
             if u.is_ascii_alphabetic() {
                 total_alpha += 1;
-                if !matches!(
-                    u,
-                    b'A' | b'C' | b'G' | b'T' | b'U' | b'N' | b'R' | b'Y' | b'S' | b'W' | b'K' | b'M'
-                ) {
-                    non_dna_aa += 1;
-                } else if matches!(u, b'E' | b'F' | b'I' | b'L' | b'P' | b'Q') {
+                if byte_to_nt_mask(u).is_none() {
                     non_dna_aa += 1;
                 }
             }
@@ -674,7 +666,7 @@ pub fn detect_seq_mode(seqs: &[RawSeq], gc: &GeneticCode) -> SeqMode {
     let mut div3_count = 0usize;
     for s in seqs {
         let masks: Vec<u8> = s.raw_bytes.iter().filter_map(|&b| byte_to_nt_mask(b)).collect();
-        if masks.len() >= 30 && masks.len() % 3 == 0 {
+        if masks.len() >= 30 && masks.len().is_multiple_of(3) {
             div3_count += 1;
         }
         let n_cod = masks.len() / 3;
@@ -727,8 +719,12 @@ pub fn detect_seq_mode(seqs: &[RawSeq], gc: &GeneticCode) -> SeqMode {
 }
 
 pub fn parse_sequences_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
-    let trimmed = input.trim_start();
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("#NEXUS") {
+    let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim_start();
+    if trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"#NEXUS"))
+    {
         parse_nexus_str(trimmed)
     } else if !trimmed.starts_with('>') && is_phylip_header_str(trimmed) {
         parse_phylip_str(trimmed)
@@ -739,7 +735,7 @@ pub fn parse_sequences_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>)
 
 fn is_phylip_header_str(trimmed: &str) -> bool {
     let Some(first) = trimmed
-        .split(|c| c == '\n' || c == '\r')
+        .split(['\n', '\r'])
         .map(str::trim)
         .find(|l| !l.is_empty())
     else {
@@ -756,7 +752,7 @@ fn is_phylip_header_str(trimmed: &str) -> bool {
 
 fn parse_phylip_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
     let mut lines = input
-        .split(|c| c == '\n' || c == '\r')
+        .split(['\n', '\r'])
         .map(str::trim)
         .filter(|l| !l.is_empty());
     let Some(hdr) = lines.next() else {
@@ -805,7 +801,7 @@ fn parse_phylip_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
 
     let mut raw_seqs = Vec::with_capacity(ids.len());
     let mut aligned_seqs = Vec::with_capacity(ids.len());
-    for (id, aln) in ids.into_iter().zip(seqs.into_iter()) {
+    for (id, aln) in ids.into_iter().zip(seqs) {
         let raw_bytes = aln
             .iter()
             .copied()
@@ -826,7 +822,7 @@ fn parse_fasta_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
     let mut cur_id: Option<String> = None;
     let mut cur_aligned: Vec<u8> = Vec::new();
 
-    for line in input.split(|c| c == '\n' || c == '\r') {
+    for line in input.split(['\n', '\r']) {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
@@ -868,7 +864,7 @@ fn parse_nexus_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
     let mut order: Vec<String> = Vec::new();
     let mut map: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
 
-    for raw_line in input.split(|c| c == '\n' || c == '\r') {
+    for raw_line in input.split(['\n', '\r']) {
         let mut line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -889,20 +885,40 @@ fn parse_nexus_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
         }
         if !line.is_empty() && !line.starts_with('[') {
             let (id, seq_part) = if let Some(rest) = line.strip_prefix('\'') {
-                if let Some(end_q) = rest.find('\'') {
-                    (&rest[..end_q], rest[end_q + 1..].trim())
-                } else {
+                let rb = rest.as_bytes();
+                let mut qi = 0usize;
+                let mut unquoted = String::new();
+                let mut closed = false;
+                let mut start_seg = 0usize;
+                while qi < rb.len() {
+                    if rb[qi] == b'\'' {
+                        unquoted.push_str(&rest[start_seg..qi]);
+                        if qi + 1 < rb.len() && rb[qi + 1] == b'\'' {
+                            unquoted.push('\'');
+                            qi += 2;
+                            start_seg = qi;
+                            continue;
+                        }
+                        closed = true;
+                        qi += 1;
+                        break;
+                    }
+                    qi += 1;
+                }
+                if !closed {
                     continue;
                 }
+                (std::borrow::Cow::Owned(unquoted), rest[qi..].trim())
             } else {
                 let mut parts = line.splitn(2, char::is_whitespace);
                 let id = parts.next().unwrap_or("");
                 let seq_part = parts.next().unwrap_or("").trim();
-                (id, seq_part)
+                (std::borrow::Cow::Borrowed(id), seq_part)
             };
             if !id.is_empty() && !seq_part.is_empty() {
-                let entry = map.entry(id.to_string()).or_insert_with(|| {
-                    order.push(id.to_string());
+                let id_str = id.into_owned();
+                let entry = map.entry(id_str.clone()).or_insert_with(|| {
+                    order.push(id_str);
                     Vec::new()
                 });
                 for b in seq_part.bytes() {

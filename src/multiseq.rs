@@ -960,11 +960,11 @@ fn build_consistent_lookup(
     };
 
     #[inline]
-    fn direct_adj_view<'a>(
-        data: &'a HashMap<u64, DirectAdjData>,
+    fn direct_adj_view(
+        data: &HashMap<u64, DirectAdjData>,
         src: usize,
         dst: usize,
-    ) -> (&'a [(u32, f32)], &'a [u32], &'a [f32], f64) {
+    ) -> (&[(u32, f32)], &[u32], &[f32], f64) {
         let d = &data[&pair_key(src, dst)];
         if src < dst {
             (&d.edges_ab, &d.off_ab, &d.reach_ab, d.cov)
@@ -1891,7 +1891,7 @@ fn align_subprofiles_5state(
                                 b_sc = v;
                                 b_idx = vi;
                             }
-                            idx -= idx & idx.wrapping_neg();
+                            idx -= idx.isolate_lowest_one();
                         }
                         row_tmp.push((p, q, b_sc + gain, b_idx));
                     }
@@ -1907,7 +1907,7 @@ fn align_subprofiles_5state(
                             if sc > bit[idx].0 {
                                 bit[idx] = (sc, cid);
                             }
-                            idx += idx & idx.wrapping_neg();
+                            idx += idx.isolate_lowest_one();
                         }
                     }
                 }
@@ -2309,7 +2309,7 @@ fn align_subprofiles_5state(
                             b_sc = v;
                             b_idx = vi;
                         }
-                        idx -= idx & idx.wrapping_neg();
+                        idx -= idx.isolate_lowest_one();
                     }
                     row_tmp.push((p, q, b_sc + gain, b_idx));
                 }
@@ -2325,7 +2325,7 @@ fn align_subprofiles_5state(
                         if sc > bit[idx].0 {
                             bit[idx] = (sc, cid);
                         }
-                        idx += idx & idx.wrapping_neg();
+                        idx += idx.isolate_lowest_one();
                     }
                 }
             }
@@ -2684,7 +2684,7 @@ fn uf_find(p: &mut [usize], x: usize) -> usize {
 #[inline]
 fn is_clean_seq(p: &PreparedSeq) -> bool {
     p.seq.mode != SeqMode::Codon
-        || (p.seq.nt_tokens.len() % 3 == 0 && !p.seq.has_unambiguous_internal_stop)
+        || (p.seq.nt_tokens.len().is_multiple_of(3) && !p.seq.has_unambiguous_internal_stop)
 }
 
 #[inline]
@@ -2955,7 +2955,7 @@ fn ensure_pairs_evaluated_with_posteriors(
     uniq.dedup();
 
     enum PostJob {
-        Populate(usize, usize, PairHomologyResult, PairForwardState),
+        Populate(usize, usize, Box<(PairHomologyResult, PairForwardState)>),
         EvalFull(usize, usize),
     }
 
@@ -2971,7 +2971,7 @@ fn ensure_pairs_evaluated_with_posteriors(
             }
             if let Some(st) = state_map.remove(&key) {
                 let res = pair_map.remove(&key).unwrap();
-                jobs.push(PostJob::Populate(a, b, res, st));
+                jobs.push(PostJob::Populate(a, b, Box::new((res, st))));
                 continue;
             }
         }
@@ -2988,7 +2988,8 @@ fn ensure_pairs_evaluated_with_posteriors(
         let results: Vec<(usize, usize, PairHomologyResult)> = chunk
             .into_par_iter()
             .map(|job| match job {
-                PostJob::Populate(a, b, mut res, st) => {
+                PostJob::Populate(a, b, boxed) => {
+                    let (mut res, st) = *boxed;
                     populate_pair_posteriors_prepared(
                         &mut res,
                         &st,
@@ -3009,10 +3010,8 @@ fn ensure_pairs_evaluated_with_posteriors(
         for (a, b, res) in results {
             pair_map.insert(pair_key(a, b), res);
         }
-        if prepared.len() > 300 {
-            for p in prepared.iter_mut() {
-                p.reset_regime_locks();
-            }
+        for p in prepared.iter_mut() {
+            p.reset_regime_locks();
         }
     }
 }
@@ -3505,7 +3504,7 @@ fn audit_cohort_frameshifts(
     }
 
     let clean_candidates: Vec<usize> = (0..n)
-        .filter(|&i| seqs[i].nt_tokens.len() % 3 == 0 && !seqs[i].has_unambiguous_internal_stop)
+        .filter(|&i| seqs[i].nt_tokens.len().is_multiple_of(3) && !seqs[i].has_unambiguous_internal_stop)
         .collect();
     if clean_candidates.is_empty() {
         return (Vec::new(), 0.0);
@@ -3520,7 +3519,7 @@ fn audit_cohort_frameshifts(
         .into_par_iter()
         .map(|i| {
             let needs =
-                seqs[i].nt_tokens.len() % 3 != 0 || seqs[i].has_unambiguous_internal_stop;
+                !seqs[i].nt_tokens.len().is_multiple_of(3) || seqs[i].has_unambiguous_internal_stop;
             if !needs {
                 return None;
             }
@@ -3562,7 +3561,7 @@ fn audit_cohort_frameshifts(
         let clean_unrepaired: Vec<usize> = (0..n)
             .filter(|&i| {
                 !pass_a_repaired[i]
-                    && seqs[i].nt_tokens.len() % 3 == 0
+                    && seqs[i].nt_tokens.len().is_multiple_of(3)
                     && !seqs[i].has_unambiguous_internal_stop
             })
             .collect();
@@ -3637,7 +3636,7 @@ fn audit_cohort_frameshifts(
                 .into_par_iter()
                 .map(|i| {
                     if pass_a_repaired[i]
-                        || seqs[i].nt_tokens.len() % 3 != 0
+                        || !seqs[i].nt_tokens.len().is_multiple_of(3)
                         || seqs[i].has_unambiguous_internal_stop
                         || seqs[i].nt_tokens.len() > 6000
                         || !is_flagged[i]
@@ -3787,7 +3786,7 @@ fn build_quick_component_profile(
                 let ga = comp_indices[a];
                 let gb = comp_indices[b];
                 let (lo, hi) = (ga.min(gb), ga.max(gb));
-                if m <= 24 || pair_map.get(&pair_key(lo, hi)).map_or(false, |r| r.mdl_gain_nats > -2.5) {
+                if m <= 24 || pair_map.get(&pair_key(lo, hi)).is_some_and(|r| r.mdl_gain_nats > -2.5) {
                     internal_pairs.push((lo, hi));
                 }
             }
@@ -3918,7 +3917,7 @@ fn colinear_chain_niche_gain(
     if raw_hits.is_empty() {
         return 0.0;
     }
-    raw_hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    raw_hits.sort_unstable_by_key(|a| a.0);
 
     let mut cands: Vec<(usize, usize, f64)> = Vec::new();
     let mut joint = vec![0.0f64; k_dim];
@@ -3985,7 +3984,7 @@ fn colinear_chain_niche_gain(
             let mut k = q;
             while k > 0 {
                 prev = better_chain(prev, bit[k]);
-                k -= k & k.wrapping_neg();
+                k -= k.isolate_lowest_one();
             }
             let val = (prev.0 + 1, prev.1 + delta);
             best_overall = better_chain(best_overall, val);
@@ -3994,7 +3993,7 @@ fn colinear_chain_niche_gain(
         for (mut k, val) in updates {
             while k <= mv {
                 bit[k] = better_chain(bit[k], val);
-                k += k & k.wrapping_neg();
+                k += k.isolate_lowest_one();
             }
         }
         start = end;
@@ -5408,20 +5407,52 @@ fn project_alignment_onto_tree_with_extras(
     let mut horizon_bubbles = Vec::new();
     let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
     if m >= 2 {
-        let stride = m + 1;
-        let col_prefs: Vec<Vec<u32>> = cols
-            .par_iter()
-            .map(|col| {
-                let mut pref = vec![0u32; stride];
-                for &(t, _) in col {
-                    pref[leaf_dfs_pos[t] + 1] = 1;
+        // Compact flat sorted DFS-position index (`sum_c |col_c|` u32s instead of dense `num_cols * (m + 1)`!)
+        let total_occ: usize = cols.iter().map(|c| c.len()).sum();
+        let mut col_dfs_offs: Vec<usize> = Vec::with_capacity(num_cols + 1);
+        let mut col_dfs_vals: Vec<u32> = Vec::with_capacity(total_occ);
+        let mut col_min_max: Vec<(u32, u32)> = Vec::with_capacity(num_cols);
+        col_dfs_offs.push(0);
+        for col in cols {
+            let start = col_dfs_vals.len();
+            for &(t, _) in col {
+                col_dfs_vals.push(leaf_dfs_pos[t] as u32);
+            }
+            let slice = &mut col_dfs_vals[start..];
+            slice.sort_unstable();
+            // Deduplicate defensively so count matches unique leaf occupancy per column
+            let mut write = 0usize;
+            for read in 0..slice.len() {
+                if write == 0 || slice[read] != slice[write - 1] {
+                    slice[write] = slice[read];
+                    write += 1;
                 }
-                for p in 1..stride {
-                    pref[p] += pref[p - 1];
-                }
-                pref
-            })
-            .collect();
+            }
+            col_dfs_vals.truncate(start + write);
+            if write > 0 {
+                col_min_max.push((col_dfs_vals[start], col_dfs_vals[start + write - 1]));
+            } else {
+                col_min_max.push((u32::MAX, 0));
+            }
+            col_dfs_offs.push(col_dfs_vals.len());
+        }
+
+        #[inline]
+        fn count_in_dfs_range(
+            vals: &[u32],
+            min_d: u32,
+            max_d: u32,
+            tin_u: u32,
+            tout_u: u32,
+        ) -> usize {
+            if vals.is_empty() || max_d < tin_u || min_d >= tout_u {
+                0
+            } else if min_d >= tin_u && max_d < tout_u {
+                vals.len()
+            } else {
+                vals.partition_point(|&d| d < tout_u) - vals.partition_point(|&d| d < tin_u)
+            }
+        }
 
         horizon_bubbles = (m..num_nodes)
             .into_par_iter()
@@ -5431,10 +5462,16 @@ fn project_alignment_onto_tree_with_extras(
                 let (Some(left_id), Some(right_id)) = (rec.left_node_id, rec.right_node_id) else {
                     return Vec::new();
                 };
+                let s_tin_u = tin[split_node_id] as u32;
+                let s_tout_u = tout[split_node_id] as u32;
                 let l_tin = tin[left_id];
                 let l_tout = tout[left_id];
                 let r_tin = tin[right_id];
                 let r_tout = tout[right_id];
+                let l_tin_u = l_tin as u32;
+                let l_tout_u = l_tout as u32;
+                let r_tin_u = r_tin as u32;
+                let r_tout_u = r_tout as u32;
                 let n_l = l_tout - l_tin;
                 let n_r = r_tout - r_tin;
 
@@ -5444,9 +5481,13 @@ fn project_alignment_onto_tree_with_extras(
                 let mut local_bubbles = Vec::new();
 
                 for c_idx in 0..num_cols {
-                    let pref = &col_prefs[c_idx];
-                    let l_cnt = (pref[l_tout] - pref[l_tin]) as usize;
-                    let r_cnt = (pref[r_tout] - pref[r_tin]) as usize;
+                    let (min_d, max_d) = col_min_max[c_idx];
+                    if max_d < s_tin_u || min_d >= s_tout_u {
+                        continue;
+                    }
+                    let vals = &col_dfs_vals[col_dfs_offs[c_idx]..col_dfs_offs[c_idx + 1]];
+                    let l_cnt = count_in_dfs_range(vals, min_d, max_d, l_tin_u, l_tout_u);
+                    let r_cnt = count_in_dfs_range(vals, min_d, max_d, r_tin_u, r_tout_u);
                     if l_cnt == 0 && r_cnt == 0 {
                         continue;
                     }
@@ -6004,7 +6045,7 @@ fn build_colinear_skeleton(
 
     let mut pairs: Vec<(usize, Vec<FollowerAttachment>)> = med_global
         .into_iter()
-        .zip(followers_by_med.into_iter())
+        .zip(followers_by_med)
         .collect();
     pairs.sort_unstable_by_key(|x| x.0);
     let mut sorted_meds = Vec::with_capacity(pairs.len());
@@ -6122,7 +6163,7 @@ pub fn analyze_unaligned_cohort(
     }
 
     if n == 1 {
-        let aln_str: String = prepared[0].seq.token_strings.concat();
+        let aln_str: String = prepared[0].seq.concat_tokens();
         let l1 = prepared[0].seq.len();
         let cols: Vec<AnnotatedColumn> = (0..l1)
             .map(|c| AnnotatedColumn {
@@ -6260,10 +6301,8 @@ pub fn analyze_unaligned_cohort(
                     state_map.insert(pk, s);
                 }
             }
-            if n_skel > 300 {
-                for &g in &skeleton.med_global {
-                    prepared[g].reset_regime_locks();
-                }
+            for &g in &skeleton.med_global {
+                prepared[g].reset_regime_locks();
             }
         }
     }
@@ -6394,7 +6433,7 @@ pub fn analyze_unaligned_cohort(
             prepared[g_idx].clear_dp_caches();
             let seq0 = &prepared[g_idx].seq;
             provenance_cohort_nats += single_null_nats[g_idx];
-            let aln_str = seq0.token_strings.concat();
+            let aln_str = seq0.concat_tokens();
             let comp_names = vec![seq0.id.clone()];
             let cols: Vec<AnnotatedColumn> = (0..seq0.len())
                 .map(|c| AnnotatedColumn {
@@ -6604,7 +6643,7 @@ pub fn analyze_unaligned_cohort(
                 let missing_before = verify_pairs
                     .iter()
                     .filter(|&&(lo, hi)| {
-                        !pair_map.get(&pair_key(lo, hi)).map_or(false, is_post_eval)
+                        !pair_map.get(&pair_key(lo, hi)).is_some_and(is_post_eval)
                     })
                     .count();
                 if missing_before > 0 {
@@ -6658,13 +6697,13 @@ pub fn analyze_unaligned_cohort(
                 state_map.clear();
                 state_map.shrink_to_fit();
             }
+            for &g in &skel_global_indices {
+                prepared[g].clear_dp_caches();
+            }
             let (init_tree_nodes, init_root_id, _) =
                 init_tree.flatten_and_label(&skel_comp_names);
             let lookup =
                 build_consistent_lookup(&skel_global_indices, &pair_map, &local_dist, &seq_lens);
-            for &g in &skel_global_indices {
-                prepared[g].clear_dp_caches();
-            }
             let comp_set: HashSet<usize> = skel_global_indices.iter().copied().collect();
             for (&pk, res) in pair_map.iter_mut() {
                 let ga = (pk >> 32) as usize;
@@ -7001,7 +7040,7 @@ pub fn analyze_unaligned_cohort(
             }
             for t_loc in 0..m {
                 if let Some(pos) = present_pos[t_loc] {
-                    aligned_rows[t_loc].push_str(&comp_seqs[t_loc].token_strings[pos]);
+                    aligned_rows[t_loc].push_str(comp_seqs[t_loc].token_str(pos));
                 } else {
                     aligned_rows[t_loc].push_str(gap_token);
                 }
@@ -7011,11 +7050,11 @@ pub fn analyze_unaligned_cohort(
         let aligned_fasta: Vec<(String, String)> = comp_names
             .iter()
             .cloned()
-            .zip(aligned_rows.into_iter())
+            .zip(aligned_rows)
             .collect();
         let unaligned_seqs: Vec<(String, String)> = comp_seqs
             .iter()
-            .map(|s| (s.id.clone(), s.token_strings.concat()))
+            .map(|s| (s.id.clone(), s.concat_tokens()))
             .collect();
 
         let mut comp_fs: Vec<FrameshiftEvent> = Vec::new();

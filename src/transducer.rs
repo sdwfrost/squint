@@ -703,11 +703,11 @@ pub fn run_forward_backward_regime(
                 let ln_ec0 = ln_sx + ln_pre_y_zero;
                 if ly >= 1 {
                     add_log(
-                        &mut next_row[1 * N_STATES + ST_M],
+                        &mut next_row[N_STATES + ST_M],
                         ln_ec0 + ln_enter_m + ln_emit_hom[i * ly],
                     );
                     add_log(
-                        &mut cur_row[1 * N_STATES + ST_PRE_Y],
+                        &mut cur_row[N_STATES + ST_PRE_Y],
                         ln_sx + ln_pre_y_enter + ln_m0_y[0],
                     );
                 }
@@ -908,7 +908,7 @@ pub fn run_forward_backward_regime(
         };
         let ln_ec0 = ln_sx + ln_pre_y_zero;
         if ly >= 1 {
-            let v_m = ln_ec0 + ln_enter_m + ln_emit_hom[i0 * ly + 0];
+            let v_m = ln_ec0 + ln_enter_m + ln_emit_hom[i0 * ly];
             add_log(&mut fwd[cell(i0 + 1, 1, ST_M, stride_i, stride_j)], v_m);
         }
         let v_bx = ln_ec0 + ln_enter_bx;
@@ -1453,7 +1453,7 @@ fn canon_scalar(m: &mut f64, e: &mut i32) {
         *e += e2 - 54;
     } else {
         let e2 = raw_exp - 1023;
-        if e2 > 40 || e2 < -40 {
+        if !(-40..=40).contains(&e2) {
             *m *= f64::from_bits(((1023 - e2) as u64) << 52);
             *e += e2;
         }
@@ -1533,7 +1533,7 @@ fn normalize_block_slice(slice: &mut [f64], base_exp: i32) -> i32 {
         exp_shift = -54;
     }
     let e_max = raw_exp - 1023;
-    if e_max > 64 || e_max < -64 || exp_shift != 0 {
+    if !(-64..=64).contains(&e_max) || exp_shift != 0 {
         let scale = f64::from_bits(((1023 - e_max) as u64) << 52);
         for v in slice.iter_mut() {
             *v *= scale;
@@ -2332,11 +2332,10 @@ pub fn compute_ln_path_partition_vec(
                 }
             }
 
-            if (has_prev && b > prev_last_b + 2) || (!has_prev && b > 2) {
-                if c_exp == ZERO_EXP || (row_peak_exp != ZERO_EXP && c_exp < row_peak_exp - 96) {
+            if ((has_prev && b > prev_last_b + 2) || (!has_prev && b > 2))
+                && (c_exp == ZERO_EXP || (row_peak_exp != ZERO_EXP && c_exp < row_peak_exp - 96)) {
                     break;
                 }
-            }
         }
 
         let mut last_nz_b = b_start;
@@ -2426,8 +2425,18 @@ pub fn compute_ln_path_partition(
     let ans = computed[ly];
     {
         let mut guard = cache.write().unwrap();
-        let replace = guard.get(&key).map_or(true, |v| v.len() <= ly);
+        let replace = guard.get(&key).is_none_or(|v| v.len() <= ly);
         if replace {
+            // Bound per-shard memory (~4 MiB = 524,288 f64s per shard, ~256 MiB across all 64 shards)
+            let cur_elems: usize = guard.values().map(|v| v.len()).sum();
+            if cur_elems + computed.len() > 524_288 && guard.len() >= 4 {
+                let target_keep = guard.len() / 2;
+                let keys_to_drop: Vec<(usize, u64, u64)> =
+                    guard.keys().take(guard.len() - target_keep).copied().collect();
+                for k_drop in keys_to_drop {
+                    guard.remove(&k_drop);
+                }
+            }
             guard.insert(key, computed);
         } else {
             return guard[&key][ly];
@@ -2448,7 +2457,7 @@ pub fn prewarm_path_partitions_for_cohort(
     use crate::wasm_rayon_shim::*;
 
     if let Some(&max_ly) = seq_lens.iter().max() {
-        COHORT_MAX_LY_HINT.fetch_max(max_ly, Ordering::Relaxed);
+        COHORT_MAX_LY_HINT.store(max_ly, Ordering::Relaxed);
         if max_ly > 2_000 && !regimes.is_empty() {
             let mut uniq_lx: Vec<usize> = seq_lens.iter().copied().filter(|&l| l >= 1).collect();
             uniq_lx.sort_unstable();
@@ -2644,8 +2653,7 @@ fn extract_filtered_seeds(
                     {
                         continue;
                     }
-                    let key = (0u32 << 28)
-                        | ((aa_proj[p] as u32) << 15)
+                    let key = ((aa_proj[p] as u32) << 15)
                         | ((aa_proj[p + 1] as u32) << 10)
                         | ((aa_proj[p + 2] as u32) << 5)
                         | (aa_proj[p + 3] as u32);
@@ -2700,7 +2708,7 @@ fn extract_filtered_seeds(
                     for off in 0..9 {
                         k_bits = (k_bits << 2) | (seq.tokens[p + off] as u32);
                     }
-                    raw.push(((0u32 << 28) | k_bits, p as u32, 9, 4.0));
+                    raw.push((k_bits, p as u32, 9, 4.0));
                 }
             }
             if l >= 13 {
@@ -3255,7 +3263,7 @@ pub fn build_anchor_corridor(
             if ax >= lim_x || ay >= lim_y || ax >= lx || ay >= ly {
                 break;
             }
-            if anchors.last().map_or(true, |&(px_a, py_a)| ax > px_a && ay > py_a) {
+            if anchors.last().is_none_or(|&(px_a, py_a)| ax > px_a && ay > py_a) {
                 anchors.push((ax, ay));
             }
         }
@@ -3425,7 +3433,7 @@ pub fn build_anchor_corridor(
         est_f_shared,
     );
     let full_cells = (lx + 1).saturating_mul(ly + 1);
-    if prelim.row_offset[lx + 1] * 10 >= 7 * full_cells {
+    if full_cells <= 2_500_000 && prelim.row_offset[lx + 1] * 10 >= 7 * full_cells {
         CorridorBounds::from_bounds(
             lx,
             ly,
@@ -3543,6 +3551,7 @@ struct FbWorkspace {
     ln_coarse_x: Vec<f64>,
     r_eff_buf: Vec<f64>,
     emit_hom: Vec<f64>,
+    emit_hom_alt: Vec<f64>,
     emit_coarse: Vec<f64>,
     e_pre_m: Vec<f64>,
     e_pre_blk_exp: Vec<i32>,
@@ -3559,6 +3568,27 @@ struct FbWorkspace {
     fwd_blk_exp: Vec<i32>,
     bwd: Vec<f64>,
     bwd_blk_exp: Vec<i32>,
+}
+
+impl FbWorkspace {
+    #[inline]
+    fn release_oversized_buffers(&mut self) {
+        // Prevent worker threads from permanently pinning large DP tables (> ~10 MiB per matrix)
+        const MAX_RETAINED_F64: usize = 1_310_720;
+        const MAX_RETAINED_BLK: usize = 65_536;
+        if self.fwd.capacity() > MAX_RETAINED_F64 {
+            self.fwd = Vec::new();
+        }
+        if self.bwd.capacity() > MAX_RETAINED_F64 {
+            self.bwd = Vec::new();
+        }
+        if self.fwd_blk_exp.capacity() > MAX_RETAINED_BLK {
+            self.fwd_blk_exp = Vec::new();
+        }
+        if self.bwd_blk_exp.capacity() > MAX_RETAINED_BLK {
+            self.bwd_blk_exp = Vec::new();
+        }
+    }
 }
 
 thread_local! {
@@ -3927,35 +3957,11 @@ fn run_forward_backward_regime_corridor_cached(
         }
 
         let n_emit = corridor.emit_offset[lx];
-        ws.emit_hom.resize(n_emit, 0.0);
-        ws.emit_coarse.resize(n_emit, 0.0);
-        for i in 0..lx {
-            let elo = corridor.emit_lo[i];
-            let ehi = corridor.emit_hi[i];
-            if elo < ehi {
-                let ebase = corridor.emit_offset[i];
-                let eend = ebase + (ehi - elo);
-                compute_corridor_row_emissions(
-                    i,
-                    elo,
-                    ehi,
-                    px,
-                    py,
-                    k_alpha,
-                    full_mask,
-                    local_coarse_tilts_x,
-                    &q_to_slot,
-                    &r_pow_by_slot,
-                    inv_z_q0_opt,
-                    &mut ws.ln_coarse_x,
-                    &mut ws.r_eff_buf,
-                    &mut ws.emit_hom[ebase..eend],
-                    &mut ws.emit_coarse[ebase..eend],
-                );
-            }
-        }
+        ws.emit_hom.resize(ly, 0.0);
+        ws.emit_hom_alt.resize(ly, 0.0);
+        ws.emit_coarse.resize(ly, 0.0);
 
-        // Full Linear Forward-Backward on corridor sparse storage
+        // Full Linear Forward-Backward on corridor sparse storage with per-row on-the-fly emissions
         ws.row_blk_off.clear();
         ws.row_blk_off.reserve(lx + 2);
         let mut blk_acc = 0usize;
@@ -3973,6 +3979,29 @@ fn run_forward_backward_regime_corridor_cached(
         ws.fwd_blk_exp.resize(blk_acc, ZERO_EXP);
 
         for i in 1..=lx {
+            let e_prev_lo = corridor.emit_lo[i - 1];
+            let e_prev_hi = corridor.emit_hi[i - 1];
+            let e_prev_span = e_prev_hi.saturating_sub(e_prev_lo);
+            if e_prev_span > 0 {
+                compute_corridor_row_emissions(
+                    i - 1,
+                    e_prev_lo,
+                    e_prev_hi,
+                    px,
+                    py,
+                    k_alpha,
+                    full_mask,
+                    local_coarse_tilts_x,
+                    &q_to_slot,
+                    &r_pow_by_slot,
+                    inv_z_q0_opt,
+                    &mut ws.ln_coarse_x,
+                    &mut ws.r_eff_buf,
+                    &mut ws.emit_hom[..e_prev_span],
+                    &mut ws.emit_coarse[..e_prev_span],
+                );
+            }
+
             let p_lo = corridor.j_lo[i - 1];
             let p_hi = corridor.j_hi[i - 1];
             let c_lo = corridor.j_lo[i];
@@ -3995,9 +4024,6 @@ fn run_forward_backward_regime_corridor_cached(
             let prev_blk_slice = &left_bexp[pb_start..cb_start];
             let cur_blk_slice = &mut right_bexp[..(cb_end - cb_start)];
 
-            let e_prev_base = corridor.emit_offset[i - 1];
-            let e_prev_lo = corridor.emit_lo[i - 1];
-
             forward_row_step::<true, false>(
                 i,
                 lx,
@@ -4019,7 +4045,7 @@ fn run_forward_backward_regime_corridor_cached(
                 &ws.e_pre_blk_exp,
                 &ws.emit_hom,
                 &ws.emit_coarse,
-                e_prev_base,
+                0,
                 e_prev_lo,
                 &mut eof_m,
                 &mut eof_e,
@@ -4048,6 +4074,7 @@ fn run_forward_backward_regime_corridor_cached(
         }
         canon_scalar(&mut eof_m[0], &mut eof_e[0]);
         if eof_m[0] <= 0.0 || eof_e[0] == ZERO_EXP {
+            ws.release_oversized_buffers();
             return BandedRegimeFB {
                 ln_prob_y_given_x: NEG_INF,
                 post_fine_banded: Vec::new(),
@@ -4064,6 +4091,30 @@ fn run_forward_backward_regime_corridor_cached(
         ws.bwd_blk_exp.resize(blk_acc, ZERO_EXP);
 
         for i in (1..=lx).rev() {
+            let e_prev_lo = corridor.emit_lo[i - 1];
+            let e_prev_hi = corridor.emit_hi[i - 1];
+            let e_prev_span = e_prev_hi.saturating_sub(e_prev_lo);
+            if e_prev_span > 0 {
+                compute_corridor_row_emissions(
+                    i - 1,
+                    e_prev_lo,
+                    e_prev_hi,
+                    px,
+                    py,
+                    k_alpha,
+                    full_mask,
+                    local_coarse_tilts_x,
+                    &q_to_slot,
+                    &r_pow_by_slot,
+                    inv_z_q0_opt,
+                    &mut ws.ln_coarse_x,
+                    &mut ws.r_eff_buf,
+                    &mut ws.emit_hom[..e_prev_span],
+                    &mut ws.emit_coarse[..e_prev_span],
+                );
+            }
+            let e_cur_lo = if i < lx { corridor.emit_lo[i] } else { 0 };
+
             let c_lo = corridor.j_lo[i];
             let c_hi = corridor.j_hi[i];
             let b_start = c_lo >> BLK_SHIFT;
@@ -4094,14 +4145,6 @@ fn run_forward_backward_regime_corridor_cached(
                 &next_blk_all[..(n_blk_end - c_blk_end)]
             } else {
                 &[]
-            };
-
-            let e_prev_base = corridor.emit_offset[i - 1];
-            let e_prev_lo = corridor.emit_lo[i - 1];
-            let (e_cur_base, e_cur_lo) = if i < lx {
-                (corridor.emit_offset[i], corridor.emit_lo[i])
-            } else {
-                (0, 0)
             };
 
             for b in (b_start..=b_end).rev() {
@@ -4209,7 +4252,7 @@ fn run_forward_backward_regime_corridor_cached(
                         0.0
                     };
                     let ec_prev = if in_cur_right {
-                        ws.emit_coarse[e_prev_base + (j - e_prev_lo)]
+                        ws.emit_coarse[j - e_prev_lo]
                     } else {
                         0.0
                     };
@@ -4217,7 +4260,7 @@ fn run_forward_backward_regime_corridor_cached(
                         let s_nd = if use_right { s_n_right } else { s_n_same };
                         let bm_off = ((corridor.row_offset[i + 1] - c_row_end) + (j + 1 - n_lo)) * NB;
                         (
-                            ws.emit_hom[e_cur_base + (j - e_cur_lo)],
+                            ws.emit_hom_alt[j - e_cur_lo],
                             next_all[bm_off + BM] * s_nd,
                         )
                     } else {
@@ -4350,6 +4393,7 @@ fn run_forward_backward_regime_corridor_cached(
                     normalize_block_slice(&mut cur_slice[blk_lo..blk_hi], e_ref);
             }
             let _ = nb_start;
+            std::mem::swap(&mut ws.emit_hom, &mut ws.emit_hom_alt);
         }
 
         let inv_eof_m = 1.0 / eof_m[0];
@@ -4429,6 +4473,7 @@ fn run_forward_backward_regime_corridor_cached(
         for v in &mut post_by {
             *v = v.clamp(0.0, 1.0);
         }
+        ws.release_oversized_buffers();
 
         BandedRegimeFB {
             ln_prob_y_given_x: ln_eof_total,
@@ -5002,7 +5047,7 @@ pub fn attempt_frameshift_repair_with_margin(
     let push_codon_at = |p0: usize,
                          p1: usize,
                          p2: usize,
-                         out: &mut Vec<(u8, u64, [u8; 3], [u8; 3], String)>|
+                         out: &mut Vec<(u8, u64, [u8; 3], [u8; 3])>|
      -> bool {
         let smask = gc.resolve_masks_to_sense_mask(masks[p0], masks[p1], masks[p2]);
         if smask == 0 {
@@ -5017,15 +5062,14 @@ pub fn attempt_frameshift_repair_with_margin(
             let fb = fallback.as_bytes();
             [fb[0], fb[1], fb[2]]
         };
-        let s_str = String::from_utf8(vec![cchars[0], cchars[1], cchars[2]]).unwrap();
-        out.push((s, smask, cmasks, cchars, s_str));
+        out.push((s, smask, cmasks, cchars));
         true
     };
 
     let mut cur_i = lx;
     let mut cur_u = l_nt;
     let mut cur_s = 0usize;
-    let mut rev_codons: Vec<(u8, u64, [u8; 3], [u8; 3], String)> = Vec::new();
+    let mut rev_codons: Vec<(u8, u64, [u8; 3], [u8; 3])> = Vec::new();
     let mut rev_fs: Vec<(usize, u8, bool)> = Vec::new(); // (nt_pos, shift, is_paired_exc_event)
 
     while cur_i > 0 || cur_u > 0 {
@@ -5147,13 +5191,12 @@ pub fn attempt_frameshift_repair_with_margin(
     let mut rep_tokens = Vec::with_capacity(rev_codons.len());
     let mut rep_ambig_masks = Vec::with_capacity(rev_codons.len());
     let mut rep_sym_proj = Vec::with_capacity(rev_codons.len());
-    let mut rep_token_strings = Vec::with_capacity(rev_codons.len());
     let mut rep_has_ambig = false;
     let mut rep_non_ambig_len = 0usize;
     let mut rep_nt_tokens = Vec::with_capacity(3 * rev_codons.len());
     let mut rep_nt_masks = Vec::with_capacity(3 * rev_codons.len());
     let mut rep_nt_chars = Vec::with_capacity(3 * rev_codons.len());
-    for (s, smask, cmasks, cchars, s_str) in rev_codons {
+    for (s, smask, cmasks, cchars) in rev_codons {
         rep_tokens.push(s);
         rep_ambig_masks.push(smask);
         if smask.count_ones() > 1 {
@@ -5166,13 +5209,13 @@ pub fn attempt_frameshift_repair_with_margin(
         } else {
             rep_sym_proj.push(255);
         }
-        rep_token_strings.push(s_str);
         for k in 0..3 {
             rep_nt_masks.push(cmasks[k]);
             rep_nt_tokens.push(cmasks[k].trailing_zeros() as u8);
             rep_nt_chars.push(cchars[k]);
         }
     }
+    let rep_token_ascii = rep_nt_chars.clone();
 
     let repaired = EncodedSeq {
         id: seq_target.id.clone(),
@@ -5186,7 +5229,7 @@ pub fn attempt_frameshift_repair_with_margin(
         nt_tokens: rep_nt_tokens,
         nt_masks: rep_nt_masks,
         nt_raw_chars: rep_nt_chars,
-        token_strings: rep_token_strings,
+        token_ascii: rep_token_ascii,
         has_unambiguous_internal_stop: false,
     };
 
@@ -5355,22 +5398,68 @@ fn extract_multiscale_segments(
     let mut best_end = None::<usize>;
     let mut best_val = 0.0;
 
-    for a in 0..m {
-        let mut val = strong[a].posterior;
-        let mut p_idx = None;
-        for b in 0..a {
-            if strong[b].idx_x < strong[a].idx_x && strong[b].idx_y < strong[a].idx_y {
-                if dp[b] + strong[a].posterior > val {
-                    val = dp[b] + strong[a].posterior;
-                    p_idx = Some(b);
+    if m > 0 && ly > 0 {
+        // O(M log Ly) 2D strictly-increasing max-weight chain via 1-based Fenwick tree over idx_y
+        let bit_n = ly;
+        let mut bit_val = vec![0.0f64; bit_n + 1];
+        let mut bit_idx = vec![usize::MAX; bit_n + 1];
+
+        let bit_query = |y_excl: usize, b_val: &[f64], b_idx: &[usize]| -> (f64, usize) {
+            let mut q = y_excl.min(bit_n);
+            let mut best_v = 0.0f64;
+            let mut best_i = usize::MAX;
+            while q > 0 {
+                let cv = b_val[q];
+                let ci = b_idx[q];
+                if cv > best_v || (cv == best_v && cv > 0.0 && ci < best_i) {
+                    best_v = cv;
+                    best_i = ci;
+                }
+                q &= q - 1;
+            }
+            (best_v, best_i)
+        };
+
+        let bit_update = |y0: usize, val: f64, idx: usize, b_val: &mut [f64], b_idx: &mut [usize]| {
+            let mut p = y0 + 1;
+            while p <= bit_n {
+                if val > b_val[p] || (val == b_val[p] && idx < b_idx[p]) {
+                    b_val[p] = val;
+                    b_idx[p] = idx;
+                }
+                p += p.isolate_lowest_one();
+            }
+        };
+
+        let mut run_start = 0usize;
+        while run_start < m {
+            let cur_x = strong[run_start].idx_x;
+            let mut run_end = run_start + 1;
+            while run_end < m && strong[run_end].idx_x == cur_x {
+                run_end += 1;
+            }
+            for a in run_start..run_end {
+                let post_a = strong[a].posterior;
+                let mut val = post_a;
+                let mut p_idx = None;
+                let (best_prev_v, best_prev_i) = bit_query(strong[a].idx_y, &bit_val, &bit_idx);
+                if best_prev_i != usize::MAX && best_prev_v + post_a > val {
+                    val = best_prev_v + post_a;
+                    p_idx = Some(best_prev_i);
+                }
+                dp[a] = val;
+                prev[a] = p_idx;
+                if val > best_val {
+                    best_val = val;
+                    best_end = Some(a);
                 }
             }
-        }
-        dp[a] = val;
-        prev[a] = p_idx;
-        if val > best_val {
-            best_val = val;
-            best_end = Some(a);
+            for a in run_start..run_end {
+                if strong[a].idx_y < bit_n {
+                    bit_update(strong[a].idx_y, dp[a], a, &mut bit_val, &mut bit_idx);
+                }
+            }
+            run_start = run_end;
         }
     }
 
@@ -5461,9 +5550,10 @@ fn extract_multiscale_segments(
                 0.0
             };
             let bub_score = 0.5 * (mean_bx + mean_by);
-            let kind = if !is_flank && sx > cx && sy > cy && bub_score >= 0.25 {
-                SegmentKind::CoarseBubble
-            } else if bub_score >= 0.50 && sx > cx && sy > cy {
+            let kind = if sx > cx
+                && sy > cy
+                && ((!is_flank && bub_score >= 0.25) || bub_score >= 0.50)
+            {
                 SegmentKind::CoarseBubble
             } else {
                 SegmentKind::NonHomologous
@@ -6155,9 +6245,9 @@ pub fn evaluate_pair_homology(
 
     if mode == SeqMode::Codon {
         let y_needs_audit =
-            seq_y.nt_tokens.len() % 3 != 0 || seq_y.has_unambiguous_internal_stop;
+            !seq_y.nt_tokens.len().is_multiple_of(3) || seq_y.has_unambiguous_internal_stop;
         let x_needs_audit =
-            seq_x.nt_tokens.len() % 3 != 0 || seq_x.has_unambiguous_internal_stop;
+            !seq_x.nt_tokens.len().is_multiple_of(3) || seq_x.has_unambiguous_internal_stop;
 
         if y_needs_audit {
             if let Some((rep_y, evs, pen)) = attempt_frameshift_repair(&seq_x, &seq_y, gc) {

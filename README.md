@@ -173,7 +173,7 @@ Indexed `squint subset --region` queries on `.hdb` archives complete in **`34.45
 
 ## Interactive WebAssembly Workbench (`docs/`)
 
-SQUINT includes a 100% client-side Rust + WebAssembly web application under [`docs/`](docs/index.html) designed for static GitHub Pages deployment via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) (see [`WEB_APP_UI_UX_SPEC.md`](WEB_APP_UI_UX_SPEC.md)). All sequence parsing (`FASTA`, `NEXUS`, `PHYLIP`, `.hnex`), Fixed-Share $M_0$ complexity auditing, component separation, codon frameshift repair, multi-scale alignment visualization, surgical archive subsetting, and Stage 3 scale-aware ancestral sequence & profile reconstruction (`Inside-Outside ASR` + Horizon Bubble compositions) execute locally inside a dedicated Web Worker (`docs/worker.js`).
+SQUINT includes a 100% client-side Rust + WebAssembly web application under [`docs/`](docs/index.html) designed for static GitHub Pages deployment via [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml) (see [`WEB_APP_UI_UX_SPEC.md`](WEB_APP_UI_UX_SPEC.md)). All sequence parsing (`FASTA`, `NEXUS`, `PHYLIP`, `.hnex`), Fixed-Share $M_0$ complexity auditing, component separation, codon frameshift repair, multi-scale alignment visualization, surgical archive subsetting, and Stage 3 scale-aware ancestral sequence & profile reconstruction (`Inside-Outside ASR` + Horizon Bubble compositions) execute locally inside a dedicated Web Worker (`docs/worker.js`). The workbench also streams any of the **19,946 human–862-mammal Zoonomia TOGA2 × SQUINT archives** directly from Hugging Face ([`doi:10.57967/hf/12194`](https://doi.org/10.57967/hf/12194); deep-linkable via `?toga=LRRC41`, `?toga=BRCA1`, etc.); the complete paper replication and provenance package is archived at [`doi:10.5281/zenodo.24884497`](https://doi.org/10.5281/zenodo.24884497).
 
 ```bash
 # Preview the static WebAssembly workbench locally
@@ -200,7 +200,7 @@ wasm-pack build --target web --release --no-pack --out-dir docs/pkg
 │   ├── multiseq.rs             # Progressive multi-scale profile aligner, scale labeling & LOO refine
 │   ├── ancestors.rs            # Scale-aware Inside-Outside marginal ASR, ML branch/ω fit & bubble profiles
 │   ├── storage.rs              # .hnex / .hdb (libsqlite3 FFI) / FASTA archives & indexed subsetting
-│   ├── lib.rs                  # Public library exports, WASM bindings & 38 unit/integration tests
+│   ├── lib.rs                  # Public library exports, WASM bindings & 42 unit/integration tests
 │   └── main.rs                 # CLI entrypoint (align, ancestors, convert, subset, inspect)
 └── benchmarks/                 # Self-contained benchmark harnesses, fixtures, CSV/JSON summaries, plots
 ```

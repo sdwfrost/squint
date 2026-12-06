@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::alphabet::{GeneticCode, SeqMode};
 use crate::mdl::{logsumexp_slice, mdl_gain_to_prob};
@@ -292,17 +292,27 @@ fn pow2_scale(de: i32) -> f64 {
 }
 
 #[inline(always)]
-fn canon_scalar(m: &mut f64, e: &mut i32) {
-    if *m == 0.0 || !m.is_finite() {
+pub(crate) fn canon_scalar(m: &mut f64, e: &mut i32) {
+    if *m == 0.0 || !m.is_finite() || *e == ZERO_EXP {
         *m = 0.0;
         *e = ZERO_EXP;
         return;
     }
     let bits = m.to_bits();
-    let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
-    if exp != 0 {
-        *m = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | (1023u64 << 52));
-        *e += exp;
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    if raw_exp == 0 {
+        // Rescue IEEE-754 subnormals (`0.frac * 2^-1022`) without injecting a phantom leading `1.0` bit
+        *m *= f64::from_bits((1023u64 + 54) << 52);
+        let b2 = m.to_bits();
+        let e2 = (((b2 >> 52) & 0x7ff) as i32) - 1023;
+        *m = f64::from_bits((b2 & 0x800f_ffff_ffff_ffff) | (1023u64 << 52));
+        *e += e2 - 54;
+    } else {
+        let exp = raw_exp - 1023;
+        if exp != 0 {
+            *m = f64::from_bits((bits & 0x800f_ffff_ffff_ffff) | (1023u64 << 52));
+            *e += exp;
+        }
     }
 }
 
@@ -803,7 +813,7 @@ pub fn compute_hybrid_ln_path_partition_vec(
             let sc_p3_b = pow2_scale(p3_e_b - e_ref);
             let sc_p3_l = pow2_scale(p3_e_l - e_ref);
             let sc_c_l = pow2_scale(c_e_l - e_ref);
-            let sc_seed = pow2_scale(0 - e_ref);
+            let sc_seed = pow2_scale(-e_ref);
 
             let get_p1 = |j: usize, st: usize, r: &[Vec<f64>]| -> f64 {
                 let sc = if (j >> BLK_SHIFT) == b { sc_p1_b } else { sc_p1_l };
@@ -969,8 +979,17 @@ pub fn compute_hybrid_ln_path_partition_vec(
     out
 }
 
-static HYBRID_PATH_CACHE: OnceLock<Mutex<HashMap<(usize, usize, usize), Vec<f64>>>> =
+const HYBRID_CACHE_SHARDS: usize = 64;
+static HYBRID_PATH_CACHE: OnceLock<Vec<RwLock<HashMap<(usize, usize, usize), Vec<f64>>>>> =
     OnceLock::new();
+
+#[inline]
+fn hybrid_cache_shard_idx(lx: usize, reg_idx: usize, bucket_ly: usize) -> usize {
+    let h = (lx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (reg_idx as u64).rotate_left(19)
+        ^ (bucket_ly as u64).rotate_left(37);
+    ((h ^ (h >> 32)) as usize) & (HYBRID_CACHE_SHARDS - 1)
+}
 
 pub fn compute_hybrid_ln_path_partition(
     lx: usize,
@@ -979,11 +998,16 @@ pub fn compute_hybrid_ln_path_partition(
     reg: HybridRegime,
     prior_mean_len: f64,
 ) -> f64 {
-    let cache = HYBRID_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let shards = HYBRID_PATH_CACHE.get_or_init(|| {
+        (0..HYBRID_CACHE_SHARDS)
+            .map(|_| RwLock::new(HashMap::new()))
+            .collect()
+    });
     let bucket_ly = ly.max(64).next_power_of_two();
     let key = (lx, reg_idx, bucket_ly);
+    let shard = &shards[hybrid_cache_shard_idx(lx, reg_idx, bucket_ly)];
     {
-        let guard = cache.lock().unwrap();
+        let guard = shard.read().unwrap();
         if let Some(v) = guard.get(&key) {
             if ly < v.len() {
                 return v[ly];
@@ -992,9 +1016,15 @@ pub fn compute_hybrid_ln_path_partition(
     }
     let vec_z = compute_hybrid_ln_path_partition_vec(lx, bucket_ly, reg, prior_mean_len);
     let val = vec_z[ly];
-    let mut guard = cache.lock().unwrap();
-    if guard.len() > 256 {
-        guard.clear();
+    let mut guard = shard.write().unwrap();
+    let cur_elems: usize = guard.values().map(|v| v.len()).sum();
+    if (guard.len() >= 16 || cur_elems + vec_z.len() > 262_144) && !guard.is_empty() {
+        let drop_n = (guard.len() / 2).max(1);
+        let keys_to_drop: Vec<(usize, usize, usize)> =
+            guard.keys().take(drop_n).copied().collect();
+        for k_drop in keys_to_drop {
+            guard.remove(&k_drop);
+        }
     }
     guard.insert(key, vec_z);
     val
@@ -1838,11 +1868,11 @@ pub fn run_hybrid_fb_corridor(
                     0.0
                 };
 
-                let b_m_n1 = if j + 1 <= ly { get_n1(j + 1, H_M, &ring) * e_h_next } else { 0.0 };
+                let b_m_n1 = if j < ly { get_n1(j + 1, H_M, &ring) * e_h_next } else { 0.0 };
                 let b_ix_n1 = get_n1(j, H_IX, &ring);
                 let b_bx_n1 = get_n1(j, H_BX, &ring);
-                let b_iy_c = if j + 1 <= ly { get_cur(j + 1, H_IY, &ring) } else { 0.0 };
-                let b_by_c = if j + 1 <= ly { get_cur(j + 1, H_BY, &ring) * e_c_cur } else { 0.0 };
+                let b_iy_c = if j < ly { get_cur(j + 1, H_IY, &ring) } else { 0.0 };
+                let b_by_c = if j < ly { get_cur(j + 1, H_BY, &ring) * e_c_cur } else { 0.0 };
                 let b_cm_n3 = if j + 3 <= ly { get_n3(j + 3, H_CM, &ring) * e_cod_next } else { 0.0 };
                 let b_cix_n3 = get_n3(j, H_CIX, &ring);
                 let b_ciy_c = if j + 3 <= ly { get_cur(j + 3, H_CIY, &ring) } else { 0.0 };
@@ -2352,7 +2382,7 @@ mod tests {
         let coarse_x = precompute_local_coarse_tilts(&px.seq, &tables.dna_coarse_copulas[reg_idx], 8);
         let ln_z_vec = compute_hybrid_ln_path_partition_vec_2d_exact(9, 6, reg, PRIOR_MEAN_LEN);
 
-        let nts = [b'A', b'C', b'G', b'T'];
+        let nts = *b"ACGT";
         for ly in 1usize..=5 {
             let mut sum_p = 0.0f64;
             let total = 1usize << (2 * ly);
@@ -2375,7 +2405,7 @@ mod tests {
                 sum_p += (fb.ln_prob_y_given_x - ln_z_vec[ly]).exp();
             }
             assert!(
-                sum_p <= 1.0 + 1e-6 && sum_p >= 0.90,
+                (0.90..=1.0 + 1e-6).contains(&sum_p),
                 "Kraft sum out of bounds at ly={}: sum_p={}",
                 ly,
                 sum_p

@@ -1545,6 +1545,51 @@
         </div>
       </section>
 
+      <!-- HUMAN-MAMMAL TOGA2 ATLAS BROWSER (HUGGING FACE CDN) -->
+      <section class="card" id="togaAtlasCard" style="border-color:rgba(15,118,110,0.32);">
+        <div class="hero-topline">
+          <div class="hero-verdict-wrap">
+            <span class="badge admitted">🧬 Zoonomia TOGA2 × SQUINT Atlas (19,946 Human Genes)</span>
+            <span class="hero-verdict-title">Stream Any Human–862-Mammal Hierarchical Alignment Directly from Hugging Face</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <a class="btn btn-sm" href="https://doi.org/10.57967/hf/12194" target="_blank" rel="noopener noreferrer" style="text-decoration:none; font-family:var(--font-mono); font-size:11.5px;">doi:10.57967/hf/12194 ↗</a>
+            <a class="btn btn-sm" href="https://huggingface.co/datasets/sergeilkp/squint-toga2" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">HF Dataset ↗</a>
+          </div>
+        </div>
+        <div style="padding:16px 22px; display:flex; flex-direction:column; gap:12px;">
+          <div style="font-size:13px; color:var(--ink-secondary); line-height:1.48;">
+            Search all <strong>19,946</strong> human protein-coding ortholog cohorts (up to 866 placental mammals) to inspect universal cores, clade-restricted modules, repaired draft frameshifts, and unalignable Horizon Bubbles client-side via streaming <code>.hnex.gz</code> archives—or download lossless SQLite <code>.hdb.zst</code> archives for CLI queries.
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <input type="text" id="togaSearchInput" class="clean-input"
+                   style="flex:1 1 300px; font-family:var(--font-mono); font-size:13px;"
+                   placeholder="Type HGNC symbol or Ensembl/RefSeq ID (e.g., LRRC41, BRCA1, MECP2, PCSK9, FUS, PKD1)…"
+                   onfocus="ensureTogaManifestLoaded()"
+                   oninput="onTogaSearchInput()"
+                   onkeydown="if(event.key==='Enter'){event.preventDefault();launchTopTogaMatch();}" />
+            <button class="btn btn-primary btn-sm" id="btnLoadTogaTop" onclick="launchTopTogaMatch()">⚡ Open Top Match in Workbench</button>
+          </div>
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span style="font-size:11.5px; font-weight:600; color:var(--ink-muted); margin-right:2px;">Flagships:</span>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('LRRC41')">LRRC41</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('TGFB2')">TGFB2</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('FUS')">FUS</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('GJD2')">GJD2</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('BCL11B')">BCL11B</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('SMC5')">SMC5</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('BRCA1')">BRCA1</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('MECP2')">MECP2</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('PCSK9')">PCSK9</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('CFTR')">CFTR</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('TP53')">TP53</button>
+            <button class="walkthrough-chip-btn" onclick="launchTogaByGene('PKD1')">PKD1</button>
+          </div>
+          <div id="togaStatusLine" style="display:none; font-size:12px; font-family:var(--font-mono); color:var(--ink-secondary);"></div>
+          <div id="togaMatchList" style="display:none;"></div>
+        </div>
+      </section>
+
       <!-- CURATED BIOLOGICAL SHOWCASE GRID -->
       <section>
         <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
@@ -3108,23 +3153,107 @@
     async function loadHnexDirectly(hnexText, label) {
       try {
         currentRawText = hnexText;
+        if (label) {
+          currentDatasetLabel = label;
+          setCustomDropdownLabel(label);
+        }
         flushAnalysisResults(0);
+        setEngineLed('busy', `Parsing ${label || '.hnex'}…`);
         document.getElementById('tabStage1')?.classList.add('running');
         const msg = await callWorker({ type: 'load_hnex', hnexText });
         document.getElementById('tabStage1')?.classList.remove('running');
         alignPayload = JSON.parse(msg.jsonStr);
         stageRuntimeMs.stage1 = msg.wallMs || 0;
         stageRuntimeMs.stage2 = 0;
-        // Also populate Stage 0 quickly from raw text
-        const s0Msg = await callWorker({ type: 'inspect_stage0', inputText: hnexText, mode: 'auto', deduplicate: false });
-        stage0Data = JSON.parse(s0Msg.jsonStr);
-        stageRuntimeMs.stage0 = s0Msg.wallMs || 0;
+        // For multi-megabyte precomputed archives (e.g. 850-mammal TOGA2 cohorts), synthesize Stage 0 summary
+        // directly from the parsed ledger in O(N) instead of re-running a heavy Fixed-Share M0 scan on the main load path
+        if (hnexText.length > 400000 && alignPayload?.ledger?.components) {
+          const t0s = performance.now();
+          stage0Data = buildFastStage0FromLedger(alignPayload.ledger);
+          stageRuntimeMs.stage0 = performance.now() - t0s;
+        } else {
+          const s0Msg = await callWorker({ type: 'inspect_stage0', inputText: hnexText, mode: 'auto', deduplicate: false });
+          stage0Data = JSON.parse(s0Msg.jsonStr);
+          stageRuntimeMs.stage0 = s0Msg.wallMs || 0;
+        }
         renderStage0View();
         onAlignPayloadLoaded(true);
       } catch (err) {
+        document.getElementById('tabStage1')?.classList.remove('running');
         setEngineLed('error', 'Load .hnex Error');
         alert('Failed loading .hnex archive: ' + (err?.message || err));
       }
+    }
+
+    function buildFastStage0FromLedger(ledger) {
+      const mode = ledger.mode || 'Codon';
+      const step = mode === 'Codon' ? 3 : 1;
+      const fsSeqs = new Set();
+      for (const comp of (ledger.components || [])) {
+        for (const fs of (comp.frameshifts_repaired || [])) {
+          if (fs.seq_id) fsSeqs.add(fs.seq_id);
+        }
+      }
+      const taxa = [];
+      let minLen = Infinity;
+      let maxLen = 0;
+      let fsCount = 0;
+      let seqIdx = 0;
+      const allSeqs = (ledger.components || []).flatMap(c => c.unaligned_seqs || []);
+      const avgL0 = (ledger.total_null_m0_nats || 0) / Math.max(1, allSeqs.length);
+      for (const [id, raw] of allSeqs) {
+        const L = raw.length;
+        if (L < minLen) minLen = L;
+        if (L > maxLen) maxLen = L;
+        const tokLen = Math.max(1, Math.floor(L / step));
+        const mod3 = mode === 'Codon' ? (L % 3) : 0;
+        const hasFs = mode === 'Codon' && (mod3 !== 0 || fsSeqs.has(id));
+        if (hasFs) fsCount++;
+        let gcCount = 0;
+        let nonAmbig = 0;
+        for (let k = 0; k < L; k++) {
+          const ch = raw.charCodeAt(k) & ~32;
+          if (ch === 67 || ch === 71) gcCount++; // C or G
+          if (ch === 65 || ch === 67 || ch === 71 || ch === 84 || ch === 85) nonAmbig++;
+        }
+        const gcPct = mode === 'Protein' ? 0 : (L > 0 ? (gcCount * 100) / L : 0);
+        const nonAmbigTok = mode === 'Protein' ? L : Math.floor(nonAmbig / step);
+        const ambigPct = L > 0 ? Math.max(0, 100 * (1 - (mode === 'Protein' ? 1 : nonAmbig / L))) : 0;
+        taxa.push({
+          index: seqIdx++,
+          id,
+          admitted: true,
+          is_duplicate: false,
+          duplicate_of: null,
+          raw_nt_or_aa_len: L,
+          token_len: tokLen,
+          non_ambig_len: nonAmbigTok,
+          ambig_pct: ambigPct,
+          len_mod_3: mod3,
+          has_internal_stop: fsSeqs.has(id),
+          gc_or_hydro: gcPct,
+          l0_nats: avgL0,
+          bits_per_token: (avgL0 * Math.LOG2E) / tokLen,
+          mean_repeat_weight: 0.02,
+          repeat_sparkline: [0.02, 0.02],
+        });
+      }
+      if (!Number.isFinite(minLen)) minLen = 0;
+      return {
+        mode,
+        mito_tga_trp: false,
+        total_sequences: taxa.length,
+        admitted_sequences: taxa.length,
+        duplicate_count: 0,
+        frameshift_candidate_count: fsCount,
+        min_raw_len: minLen,
+        max_raw_len: maxLen,
+        total_l0_nats: ledger.total_null_m0_nats || 0,
+        mean_repeat_weight: 0.02,
+        has_ref_msa: false,
+        ref_cols: 0,
+        taxa,
+      };
     }
 
     async function ingestDecodedDatasetText(text, label) {
@@ -3961,7 +4090,16 @@
 
     function onAlignPayloadLoaded(goStage2) {
       const l = alignPayload.ledger;
-      activeCompIdx = 0;
+      let bestIdx = 0;
+      let bestN = -1;
+      (l.components || []).forEach((c, idx) => {
+        const n = (c.sequence_ids || []).length;
+        if (n > bestN) {
+          bestN = n;
+          bestIdx = idx;
+        }
+      });
+      activeCompIdx = bestIdx;
       msaHighlightCols = null;
       lastDossierHtml = '';
       lastSubsetPayload = null;
@@ -3976,7 +4114,7 @@
       document.getElementById('stepState3').textContent = 'Ready';
       setEngineLed('ready', `K=${l.num_homology_components} • Ready`);
 
-      selectComponent(0, false);
+      selectComponent(bestIdx, false);
       renderStage1View();
       renderStage2View();
       populateSubsetControls();
@@ -5829,6 +5967,182 @@ ${escapeHtml(seqStr)}</pre>
       lastAncestorsPayload,
     });
 
+    // =========================================================================
+    // TOGA2 HUMAN-MAMMAL HUGGING FACE ATLAS INTEGRATION
+    // =========================================================================
+    const TOGA_HF_BASE = 'https://huggingface.co/datasets/sergeilkp/squint-toga2/resolve/main';
+    let togaManifest = null;
+    let togaManifestPromise = null;
+    let togaCurrentMatches = [];
+
+    function setTogaStatus(msg, isError = false) {
+      const el = document.getElementById('togaStatusLine');
+      if (!el) return;
+      if (!msg) {
+        el.style.display = 'none';
+        el.textContent = '';
+        return;
+      }
+      el.style.display = 'block';
+      el.style.color = isError ? 'var(--red)' : 'var(--ink-secondary)';
+      el.textContent = msg;
+    }
+
+    window.ensureTogaManifestLoaded = async function() {
+      if (togaManifest) return togaManifest;
+      if (togaManifestPromise) return togaManifestPromise;
+      setTogaStatus('Loading 19,946-gene TOGA2 index from Hugging Face CDN…');
+      togaManifestPromise = (async () => {
+        try {
+          const resp = await fetch(`${TOGA_HF_BASE}/manifest.json`);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching TOGA2 manifest.json`);
+          togaManifest = await resp.json();
+          for (const c of (togaManifest.cohorts || [])) {
+            c._gu = String(c.gene || '').toUpperCase();
+            c._tu = String(c.transcript || '').toUpperCase();
+          }
+          setTogaStatus(`✓ Ready — ${(togaManifest.cohorts || []).length.toLocaleString()} human–mammal cohorts indexed.`);
+          return togaManifest;
+        } catch (err) {
+          togaManifestPromise = null;
+          setTogaStatus(`Failed loading TOGA2 index: ${err?.message || err}`, true);
+          throw err;
+        }
+      })();
+      return togaManifestPromise;
+    };
+
+    function rankTogaCohorts(query) {
+      if (!togaManifest || !Array.isArray(togaManifest.cohorts)) return [];
+      const q = String(query || '').trim().toUpperCase();
+      if (!q) return [];
+      const exact = [];
+      const prefix = [];
+      const substr = [];
+      for (const c of togaManifest.cohorts) {
+        if (c._gu === q || c._tu === q || c._tu.startsWith(q + '.')) {
+          exact.push(c);
+        } else if (c._gu.startsWith(q) || c._tu.startsWith(q)) {
+          prefix.push(c);
+        } else if (substr.length < 16 && (c._gu.includes(q) || c._tu.includes(q))) {
+          substr.push(c);
+        }
+      }
+      exact.sort((a, b) => b.n_seqs - a.n_seqs);
+      prefix.sort((a, b) => a._gu.length - b._gu.length || b.n_seqs - a.n_seqs);
+      return [...exact, ...prefix, ...substr].slice(0, 8);
+    }
+
+    window.onTogaSearchInput = async function() {
+      const val = document.getElementById('togaSearchInput')?.value || '';
+      const box = document.getElementById('togaMatchList');
+      if (!val.trim()) {
+        togaCurrentMatches = [];
+        if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+        return;
+      }
+      await window.ensureTogaManifestLoaded();
+      const matches = rankTogaCohorts(val);
+      togaCurrentMatches = matches;
+      if (!box) return;
+      box.style.display = 'block';
+      if (!matches.length) {
+        box.innerHTML = `<div style="font-size:12.5px; color:var(--ink-muted); padding:6px 2px;">No matching human gene or transcript found in the 19,946 TOGA2 cohorts.</div>`;
+        return;
+      }
+      const base = togaManifest.base_resolve_url || TOGA_HF_BASE;
+      box.innerHTML = `
+        <div class="table-wrap" style="border:1px solid var(--border); border-radius:8px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Gene</th>
+                <th>Transcript</th>
+                <th style="text-align:right;">Mammals</th>
+                <th style="text-align:right;">Comps</th>
+                <th style="text-align:right;">Core / Clade Cols</th>
+                <th style="text-align:right;">Bubbles</th>
+                <th style="text-align:right;">Frameshifts</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${matches.map((m, idx) => `
+                <tr>
+                  <td class="mono" style="font-weight:700;">${escapeHtml(m.gene)}</td>
+                  <td class="mono" style="color:var(--ink-secondary);">${escapeHtml(m.transcript)}</td>
+                  <td class="mono" style="text-align:right;">${m.n_seqs}</td>
+                  <td class="mono" style="text-align:right;">${m.n_components}</td>
+                  <td class="mono" style="text-align:right;">${m.global_fine_cols.toLocaleString()} / ${m.clade_local_cols.toLocaleString()}</td>
+                  <td class="mono" style="text-align:right;">${m.bubbles}</td>
+                  <td class="mono" style="text-align:right;">${m.frameshifts}</td>
+                  <td>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                      <button class="btn btn-primary btn-sm" onclick="loadTogaCohortEntry(${idx})">▶ Open</button>
+                      <a class="btn btn-sm" href="${escapeHtml(`${base}/${m.hdb_relpath}`)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">↓ .hdb.zst</a>
+                    </div>
+                  </td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    };
+
+    window.loadTogaCohortEntry = async function(matchIdxOrEntry) {
+      const entry = typeof matchIdxOrEntry === 'number' ? togaCurrentMatches[matchIdxOrEntry] : matchIdxOrEntry;
+      if (!entry) return;
+      const base = (togaManifest && togaManifest.base_resolve_url) || TOGA_HF_BASE;
+      const url = `${base}/${entry.hnex_relpath}`;
+      const label = `${entry.gene} (${entry.transcript} • ${entry.n_seqs} mammals)`;
+      try {
+        abortRunningWorkerIfBusy();
+        setEngineLed('busy', `Streaming ${entry.gene}…`);
+        setTogaStatus(`Streaming & decompressing ${entry.gene} (${entry.transcript}, ${entry.n_seqs} mammals) from Hugging Face CDN…`);
+        const resp = await fetch(url);
+        if (resp.status === 404) {
+          setEngineLed('ready', 'WASM Ready');
+          setTogaStatus(`Cohort ${entry.gene} (${entry.transcript}) is currently syncing to Hugging Face CDN — please retry in a few minutes.`, true);
+          return;
+        }
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${entry.hnex_relpath}`);
+        const buf = await resp.arrayBuffer();
+        const hnexText = await decodePayloadBuffer(buf, entry.hnex_relpath, resp.headers.get('content-type'));
+        setTogaStatus(`✓ Loaded ${entry.gene} (${entry.n_seqs} mammals, ${(buf.byteLength / (1024 * 1024)).toFixed(2)} MiB .hnex.gz).`);
+        try {
+          const nextUrl = new URL(window.location.href);
+          nextUrl.searchParams.set('toga', entry.gene);
+          nextUrl.searchParams.delete('preset');
+          window.history.replaceState({}, '', nextUrl.toString());
+        } catch (_e) {}
+        await loadHnexDirectly(hnexText, label);
+      } catch (err) {
+        setEngineLed('error', 'TOGA2 Stream Error');
+        setTogaStatus(`Error loading ${entry.gene}: ${err?.message || err}`, true);
+      }
+    };
+
+    window.launchTopTogaMatch = async function() {
+      const q = (document.getElementById('togaSearchInput')?.value || '').trim();
+      if (!q) return;
+      await window.ensureTogaManifestLoaded();
+      const matches = rankTogaCohorts(q);
+      togaCurrentMatches = matches;
+      if (!matches.length) {
+        setTogaStatus(`No TOGA2 cohort matched "${q}".`, true);
+        return;
+      }
+      await window.loadTogaCohortEntry(matches[0]);
+    };
+
+    window.launchTogaByGene = async function(geneSymbol) {
+      const inp = document.getElementById('togaSearchInput');
+      if (inp) inp.value = geneSymbol;
+      await window.onTogaSearchInput();
+      if (togaCurrentMatches.length) {
+        await window.loadTogaCohortEntry(togaCurrentMatches[0]);
+      }
+    };
+
     // Boot
     renderLandingExamplesGrid();
     attachTreeCanvasListeners();
@@ -5836,9 +6150,12 @@ ${escapeHtml(seqStr)}</pre>
     updateStepperAndFooterStates();
     spawnWorker().then(() => {
       const params = new URLSearchParams(window.location.search);
+      const togaGene = params.get('toga') || params.get('gene');
       const preset = params.get('preset');
       const stepOnly = params.get('step') === '1';
-      if (preset && CURATED_COHORTS.some(c => c.id === preset)) {
+      if (togaGene) {
+        launchTogaByGene(togaGene);
+      } else if (preset && CURATED_COHORTS.some(c => c.id === preset)) {
         launchExampleCohort(preset, !stepOnly);
       }
     });

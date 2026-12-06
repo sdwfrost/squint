@@ -1,4 +1,4 @@
-/// Core Minimum Description Length (MDL) & Kraft-tight probability primitives in natural units (nats).
+//! Core Minimum Description Length (MDL) & Kraft-tight probability primitives in natural units (nats).
 
 pub const NEG_INF: f64 = f64::NEG_INFINITY;
 pub const MAX_REPEAT_PERIOD: usize = 12;
@@ -67,14 +67,14 @@ pub fn mdl_gain_to_prob(gain_nats: f64) -> f64 {
 #[inline]
 pub fn lgamma(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
-        0.99999999999980993,
+        0.999_999_999_999_809_9,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
     if z < 0.5 {
@@ -168,8 +168,6 @@ pub struct SingleSeqNullProfile {
     pub ref_repeat_weight: Vec<f64>,
     /// Per-position full causal distribution M_0(. | X_{<i}) (length L * K).
     pub site_m0_dist: Vec<f64>,
-    /// Per-position causal repeat-only distribution P_rep(. | X_{<i}) (length L * K).
-    pub site_rep_dist: Vec<f64>,
     /// Smoothed empirical stationary distribution \tilde{\pi}^{(X)} over alphabet K.
     pub stationary_pi: Vec<f64>,
 }
@@ -265,10 +263,10 @@ impl SingleSeqNullProfile {
         let mut site_ln_m0 = Vec::with_capacity(l);
         let mut site_repeat_weight = Vec::with_capacity(l);
         let mut site_m0_dist = vec![0.0f64; l * alphabet_size];
-        let mut site_rep_dist = vec![0.0f64; l * alphabet_size];
         let mut payload_nats = 0.0;
 
         let mut comp_dist = vec![0.0f64; alphabet_size];
+        let mut rep_buf = vec![0.0f64; alphabet_size];
         let mut post = vec![0.0f64; p_max + 1];
 
         for i in 0..l {
@@ -282,7 +280,7 @@ impl SingleSeqNullProfile {
             let w_comp = weights[0];
             let w_rep_sum: f64 = weights[1..].iter().sum();
 
-            let rep_slice = &mut site_rep_dist[i * alphabet_size..(i + 1) * alphabet_size];
+            let rep_slice = &mut rep_buf[..alphabet_size];
             if w_rep_sum > 1e-15 && i > 0 {
                 rep_slice.fill(0.0);
                 for p in 1..=p_max {
@@ -507,7 +505,6 @@ impl SingleSeqNullProfile {
             site_repeat_weight,
             ref_repeat_weight,
             site_m0_dist,
-            site_rep_dist,
             stationary_pi,
         }
     }
@@ -515,10 +512,5 @@ impl SingleSeqNullProfile {
     #[inline]
     pub fn m0_prob(&self, pos: usize, state: usize) -> f64 {
         self.site_m0_dist[pos * self.alphabet_size + state]
-    }
-
-    #[inline]
-    pub fn rep_prob(&self, pos: usize, state: usize) -> f64 {
-        self.site_rep_dist[pos * self.alphabet_size + state]
     }
 }

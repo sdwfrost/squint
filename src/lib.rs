@@ -1,3 +1,9 @@
+#![allow(
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+
 pub mod alphabet;
 pub mod ancestors;
 pub mod hybrid;
@@ -62,7 +68,7 @@ pub fn evaluate_against_reference_msa(
         return None;
     }
     let ref_len = ref_aligned[0].1.len();
-    if ref_len == 0 || ref_len % step != 0 || !ref_aligned.iter().all(|x| x.1.len() == ref_len) {
+    if ref_len == 0 || !ref_len.is_multiple_of(step) || !ref_aligned.iter().all(|x| x.1.len() == ref_len) {
         return None;
     }
 
@@ -337,7 +343,7 @@ pub fn inspect_stage0_json(
         .unwrap_or_else(|| alphabet::detect_seq_mode(&raw_seqs, &gc));
 
     let has_ref_msa = ref_aligned.len() >= 2
-        && ref_aligned[0].1.len() > 0
+        && !ref_aligned[0].1.is_empty()
         && ref_aligned.iter().all(|x| x.1.len() == ref_aligned[0].1.len())
         && ref_aligned
             .iter()
@@ -557,17 +563,77 @@ pub struct SubsetPayload {
     pub ledger: multiseq::CohortHomologyLedger,
 }
 
+fn estimated_archive_matrix_chars(arch: &storage::HierarchicalArchive) -> usize {
+    let tok_w = if arch.mode == alphabet::SeqMode::Codon {
+        3usize
+    } else {
+        1usize
+    };
+    arch.components
+        .iter()
+        .fold(0usize, |acc, c| {
+            acc.saturating_add(
+                c.seq_ids
+                    .len()
+                    .saturating_mul(c.num_columns)
+                    .saturating_mul(tok_w),
+            )
+        })
+}
+
+fn compact_archive_for_large_ui(
+    arch: &storage::HierarchicalArchive,
+) -> Option<storage::HierarchicalArchive> {
+    let tok_w = if arch.mode == alphabet::SeqMode::Codon {
+        3usize
+    } else {
+        1usize
+    };
+    if estimated_archive_matrix_chars(arch) <= 25_000_000 {
+        return None;
+    }
+    let mut ui_arch = arch.clone();
+    for comp in &mut ui_arch.components {
+        let comp_chars = comp
+            .seq_ids
+            .len()
+            .saturating_mul(comp.num_columns)
+            .saturating_mul(tok_w);
+        let hom_cols = comp.num_global_fine_cols + comp.num_clade_local_cols;
+        if comp.seq_ids.len() >= 2 && hom_cols > 0 && comp_chars > 15_000_000 {
+            let mut sorted: Vec<_> = comp
+                .blocks
+                .drain(..)
+                .filter(|b| b.scale != multiseq::ColumnScale::LineagePrivate)
+                .collect();
+            sorted.sort_by_key(|b| b.col_start);
+            let mut cursor = 0usize;
+            for blk in &mut sorted {
+                blk.col_start = cursor;
+                cursor += blk.col_len;
+            }
+            comp.blocks = sorted;
+            comp.num_columns = cursor;
+            comp.num_lineage_private_cols = 0;
+        }
+    }
+    Some(ui_arch)
+}
+
 fn build_align_payload(
     ledger: multiseq::CohortHomologyLedger,
     arch: &storage::HierarchicalArchive,
     ref_audit: Option<RefAuditMetrics>,
 ) -> AlignPayload {
     let rle_blocks_total = arch.components.iter().map(|c| c.blocks.len()).sum();
-    let horizon_fasta_by_comp = arch
-        .components
-        .iter()
-        .map(|c| storage::render_component_matrix(c, &arch.seqs, arch.mode, true))
-        .collect();
+    let horizon_fasta_by_comp = if estimated_archive_matrix_chars(arch) <= 15_000_000 {
+        arch.components
+            .iter()
+            .map(|c| storage::render_component_matrix(c, &arch.seqs, arch.mode, true))
+            .collect()
+    } else {
+        Vec::new()
+    };
     AlignPayload {
         ledger,
         ref_audit,
@@ -614,8 +680,11 @@ pub fn load_hnex_with_archive(
     hnex_text: &str,
 ) -> Result<(String, storage::HierarchicalArchive), String> {
     let arch = storage::read_hnex_str(hnex_text)?;
-    let ledger = arch.to_ledger();
-    let payload = build_align_payload(ledger, &arch, None);
+    let ui_arch_opt = compact_archive_for_large_ui(&arch);
+    let view_arch = ui_arch_opt.as_ref().unwrap_or(&arch);
+    let ledger = view_arch.to_ledger();
+    let mut payload = build_align_payload(ledger, view_arch, None);
+    payload.rle_blocks_total = arch.components.iter().map(|c| c.blocks.len()).sum();
     let json = serde_json::to_string(&payload)
         .map_err(|e| format!("Failed serializing .hnex archive payload: {e}"))?;
     Ok((json, arch))
@@ -658,16 +727,28 @@ pub fn subset_archive_json(
     }
 
     let sub = storage::subset_archive(arch, &spec)?;
+    let ledger = sub.to_ledger();
+    let mut fasta_text = String::new();
+    let multi = ledger.components.len() > 1;
+    for comp in &ledger.components {
+        for (name, aln) in &comp.aligned_fasta {
+            if multi {
+                fasta_text.push_str(&format!(">{} component={}\n{}\n", name, comp.component_id, aln));
+            } else {
+                fasta_text.push_str(&format!(">{}\n{}\n", name, aln));
+            }
+        }
+    }
     let payload = SubsetPayload {
         num_seqs: sub.seqs.len(),
         num_components: sub.components.len(),
         total_cols: sub.components.iter().map(|c| c.num_columns).sum(),
         total_blocks: sub.components.iter().map(|c| c.blocks.len()).sum(),
         inspect_summary: storage::inspect_archive_summary(&sub),
-        fasta_text: storage::write_flat_fasta_str(&sub, false),
+        fasta_text,
         horizon_fasta_text: storage::write_flat_fasta_str(&sub, true),
         hnex_text: storage::write_hnex_str(&sub),
-        ledger: sub.to_ledger(),
+        ledger,
     };
     serde_json::to_string(&payload).map_err(|e| format!("Failed serializing subset payload: {e}"))
 }
@@ -739,6 +820,8 @@ impl WasmSquint {
         mode_str: &str,
         eval_ref: bool,
     ) -> Result<String, JsValue> {
+        // Release previous cached archive before running a new alignment to reduce peak WASM RSS
+        self.last_arch = None;
         let (json, arch) = align_cohort_with_archive(input_text, mode_str, eval_ref)
             .map_err(|e| JsValue::from_str(&e))?;
         self.last_arch = Some(arch);
@@ -746,6 +829,7 @@ impl WasmSquint {
     }
 
     pub fn load_hnex(&mut self, hnex_text: &str) -> Result<String, JsValue> {
+        self.last_arch = None;
         let (json, arch) =
             load_hnex_with_archive(hnex_text).map_err(|e| JsValue::from_str(&e))?;
         self.last_arch = Some(arch);
@@ -961,7 +1045,7 @@ mod tests {
         //   (b) exact pointwise Length-Copula Kraft sum == 1.000000000000 for EVERY individual L_Y in 1..=7!
         let expected_mass_7 = exact_marginal_mass_up_to_len(seq_x.len(), reg, 0.8, 7);
         let mut ln_total = NEG_INF;
-        let letters = [b'A', b'C', b'G', b'T'];
+        let letters = *b"ACGT";
         for ly in 0..=7usize {
             let num_strs = 1usize << (2 * ly);
             let mut ln_len_slice = NEG_INF;
@@ -1012,7 +1096,7 @@ mod tests {
                 ln_len_slice = logsumexp2(ln_len_slice, fb.ln_prob_y_given_x);
                 for &p in &fb.post_fine {
                     assert!(
-                        p >= -1e-9 && p <= 1.0 + 1e-9,
+                        (-1e-9..=1.0 + 1e-9).contains(&p),
                         "Posterior fine out of [0,1]: {}",
                         p
                     );
@@ -1418,7 +1502,7 @@ mod tests {
             let prof_y = SingleSeqNullProfile::compute(&seq_y.tokens, 4, &bg);
             let full_corr = CorridorBounds::full(seq_x.len(), seq_y.len());
 
-            if seq_y.len() >= 1 {
+            if !seq_y.is_empty() {
                 let p_full = compute_ln_path_partition(seq_x.len(), seq_y.len(), reg, 0.8);
                 let p_corr = compute_ln_path_partition_corridor(
                     seq_x.len(),
@@ -1494,7 +1578,7 @@ mod tests {
 
         // 2. Brute-force enumeration over ALL 21,845 DNA strings Y of length 0..=7
         // under fixed Y-independent CorridorBounds::diagonal_band(3, ly, 1)
-        let letters = [b'A', b'C', b'G', b'T'];
+        let letters = *b"ACGT";
         let mut ln_total_corr = NEG_INF;
         let expected_mass_7 = exact_marginal_mass_up_to_len(seq_x.len(), reg, 0.8, 7);
 
@@ -2671,7 +2755,7 @@ mod tests {
             seed
         };
 
-        let nt_chars = [b'A', b'C', b'G', b'T'];
+        let nt_chars = *b"ACGT";
         let mut sense_codons: Vec<[u8; 3]> = Vec::new();
         for &a in &nt_chars {
             for &b in &nt_chars {
@@ -2895,9 +2979,9 @@ mod tests {
         };
 
         // 1. Dense vs corridor < 1e-10 parity under IUPAC ambiguities in Dna, Protein, and Codon
-        let nt_exact = [b'A', b'C', b'G', b'T'];
-        let nt_iupac = [b'N', b'R', b'Y', b'W'];
-        let aa_iupac = [b'X', b'B', b'Z', b'J'];
+        let nt_exact = *b"ACGT";
+        let nt_iupac = *b"NRYW";
+        let aa_iupac = *b"XBZJ";
         let mut sense_codons: Vec<[u8; 3]> = Vec::new();
         for &a in &nt_exact {
             for &b in &nt_exact {
@@ -3153,7 +3237,7 @@ mod tests {
             seed
         };
 
-        let nt_chars = [b'A', b'C', b'G', b'T'];
+        let nt_chars = *b"ACGT";
         let is_stop = |tri: &[u8]| tri == b"TAA" || tri == b"TAG" || tri == b"TGA";
         let mut sense_codons: Vec<[u8; 3]> = Vec::new();
         for &a in &nt_chars {
@@ -3381,7 +3465,7 @@ mod tests {
             seed
         };
 
-        const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        const BASES: [u8; 4] = *b"ACGT";
         let n_codons = 500usize;
         let len_nt = n_codons * 3;
         let mut anc = Vec::with_capacity(len_nt);
@@ -3427,10 +3511,10 @@ mod tests {
         seqs[1][755..764].copy_from_slice(motif);
         // Slightly diversify local wobble around 700..770 between seq 0 and seq 1 without adding indels
         for idx in (692..770).step_by(3) {
-            if idx < 700 || idx >= 709 {
+            if !(700..709).contains(&idx) {
                 seqs[0][idx] = if seqs[2][idx] == b'A' { b'G' } else { b'A' };
             }
-            if idx < 755 || idx >= 764 {
+            if !(755..764).contains(&idx) {
                 seqs[1][idx] = if seqs[3][idx] == b'C' { b'T' } else { b'C' };
             }
         }
@@ -3489,7 +3573,7 @@ mod tests {
                 if gc.triplet_to_sense[c as usize].is_none() {
                     None
                 } else {
-                    let bases = [b'A', b'C', b'G', b'T'];
+                    let bases = *b"ACGT";
                     Some([
                         bases[(c / 16) as usize],
                         bases[((c / 4) % 4) as usize],
@@ -3513,7 +3597,7 @@ mod tests {
         // Subfamily A prototype (~10% synonymous/AA diversity from anc)
         let mut sub_a = anc.clone();
         for c in 0..120 {
-            if (next_u64(&mut seed) >> 32) as usize % 10 == 0 {
+            if ((next_u64(&mut seed) >> 32) as usize).is_multiple_of(10) {
                 let nc = sense_codons[(next_u64(&mut seed) >> 24) as usize % sense_codons.len()];
                 sub_a[c * 3..c * 3 + 3].copy_from_slice(&nc);
             }
@@ -3526,7 +3610,7 @@ mod tests {
                 continue;
             }
             let src = &anc[c * 3..c * 3 + 3];
-            if (next_u64(&mut seed) >> 32) as usize % 6 == 0 {
+            if ((next_u64(&mut seed) >> 32) as usize).is_multiple_of(6) {
                 let nc = sense_codons[(next_u64(&mut seed) >> 24) as usize % sense_codons.len()];
                 sub_b.extend_from_slice(&nc);
             } else {
@@ -3539,7 +3623,7 @@ mod tests {
         for i in 0..140 {
             let mut s = sub_a.clone();
             for c in 0..120 {
-                if (next_u64(&mut seed) >> 32) as usize % 50 == 0 {
+                if ((next_u64(&mut seed) >> 32) as usize).is_multiple_of(50) {
                     let nc = sense_codons[(next_u64(&mut seed) >> 20) as usize % sense_codons.len()];
                     s[c * 3..c * 3 + 3].copy_from_slice(&nc);
                 }
@@ -3561,7 +3645,7 @@ mod tests {
         for i in 0..118 {
             let mut s = sub_b.clone();
             for c in 0..116 {
-                if (next_u64(&mut seed) >> 32) as usize % 45 == 0 {
+                if ((next_u64(&mut seed) >> 32) as usize).is_multiple_of(45) {
                     let nc = sense_codons[(next_u64(&mut seed) >> 20) as usize % sense_codons.len()];
                     s[c * 3..c * 3 + 3].copy_from_slice(&nc);
                 }
@@ -3734,7 +3818,7 @@ mod tests {
             seed
         };
 
-        const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        const BASES: [u8; 4] = *b"ACGT";
         let mut core_5 = Vec::with_capacity(1_000);
         let mut core_3 = Vec::with_capacity(1_000);
         for _ in 0..1_000 {
@@ -3745,7 +3829,7 @@ mod tests {
         // Shared off-diagonal 12-mer chaff block inserted into AT-rich loops to ensure chaining ignores chaff
         let chaff_motif = b"ATGCTAGCTAGC";
         let mut make_at_loop = |tag: u8| -> Vec<u8> {
-            let at_heavy = [b'A', b'A', b'A', b'T', b'T', b'T', b'G', b'C'];
+            let at_heavy = *b"AAATTTGC";
             let mut v = Vec::with_capacity(400);
             for idx in 0..400 {
                 if (120..132).contains(&idx) {
@@ -3772,7 +3856,7 @@ mod tests {
                 for (pos, &b) in src.iter().enumerate() {
                     let u = ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
                     // Inject chaff motif at a non-homologous off-diagonal site inside core_5 on CladeA vs core_3 on CladeB
-                    if name.starts_with("CladeA") && pos >= 200 && pos < 212 && out.len() < 1000 {
+                    if name.starts_with("CladeA") && (200..212).contains(&pos) && out.len() < 1000 {
                         out.push(chaff_motif[pos - 200]);
                     } else if u < r {
                         let off = ((next_u64() >> 32) as usize % 3) + 1;
@@ -3838,7 +3922,7 @@ mod tests {
             seed
         };
 
-        const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+        const BASES: [u8; 4] = *b"ACGT";
         let core_len = 1_560usize;
         let anc: Vec<u8> = (0..core_len)
             .map(|_| BASES[(next_u64() >> 32) as usize % 4])
@@ -4050,5 +4134,127 @@ mod tests {
         assert_eq!(reps[0].nodes.len(), 4);
         let tsv = crate::ancestors::write_ancestors_profiles_tsv_str(&reps);
         assert!(tsv.starts_with("Comp\tNode\tSite\tScale\tState\tp_max\tH_bits\tp_"));
+    }
+
+    #[test]
+    fn test_audit_utf8_hnex_and_newick_roundtrip() {
+        let fasta = "\
+>Mäuse_α1
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKL
+>Bären_β2
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKM
+>Löwe_γ3
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKV
+";
+        let (seqs, _) = parse_sequences_str(fasta);
+        assert_eq!(seqs.len(), 3);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let hnex = crate::storage::write_hnex_str(&arch);
+        let roundtrip = crate::storage::read_hnex_str(&hnex).expect("UTF-8 .hnex must parse");
+        let names: Vec<&str> = roundtrip.seqs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Mäuse_α1", "Bären_β2", "Löwe_γ3"]);
+
+        let opts = crate::ancestors::AncestorsOptions {
+            fixed_tree_newick: Some(
+                "(('Mäuse_α1':0.05,'Bären_β2':0.05)Clade_Δ:0.10,'Löwe_γ3':0.12)Root_Ω;".to_string(),
+            ),
+            component_id: None,
+            optimize_branch_lengths: false,
+        };
+        let reps = crate::ancestors::reconstruct_ancestors(&roundtrip, &opts)
+            .expect("Quoted UTF-8 Newick labels must match archive sequences");
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].nodes.len(), 2);
+        let root_rep = reps[0]
+            .nodes
+            .iter()
+            .find(|n| n.label == "Root_Ω")
+            .expect("Expected Root_Ω internal label");
+        assert_eq!(root_rep.descendant_leaves.len(), 3);
+    }
+
+    #[test]
+    fn test_audit_bom_multibyte_slice_and_iupac_bdhv_mode() {
+        // 1. Byte index 6 landing mid-UTF8 codepoint must never panic
+        let non_fasta_utf8 = "äöüß€_not_nexus";
+        let (empty_seqs, _) = parse_sequences_str(non_fasta_utf8);
+        assert!(empty_seqs.is_empty());
+
+        // 2. UTF-8 BOM before FASTA must preserve the very first sequence
+        let bom_fasta = "\u{FEFF}>seq_first\nACGTACGTACGT\n>seq_second\nACGTACGTACGA\n";
+        let (f_seqs, _) = parse_sequences_str(bom_fasta);
+        assert_eq!(f_seqs.len(), 2);
+        assert_eq!(f_seqs[0].id, "seq_first");
+
+        // 3. UTF-8 BOM before #NEXUS + escaped single quotes in taxon label
+        let bom_nexus = "\u{FEFF}#NEXUS\nBEGIN DATA;\nDIMENSIONS NTAX=2 NCHAR=12;\nFORMAT DATATYPE=DNA GAP=-;\nMATRIX\n'O''Connor_1' ACGTACGTACGT\nTaxon_2       ACGTACGTACGA\n;\nEND;\n";
+        let (n_seqs, _) = parse_sequences_str(bom_nexus);
+        assert_eq!(n_seqs.len(), 2);
+        assert_eq!(n_seqs[0].id, "O'Connor_1");
+
+        // 4. Ambiguous IUPAC DNA with >10% B/D/H/V codes must NOT be misclassified as Protein
+        let ambig_dna = "\
+>ambig1
+ACGTBDHVACGTBDHVACGTACGTACGTBDHVACGTACGTACGT
+>ambig2
+ACGTBDHVACGTBDHVACGTACGTACGTBDHVACGTACGTACGA
+";
+        let (d_seqs, _) = parse_sequences_str(ambig_dna);
+        let gc = GeneticCode::for_cohort(&d_seqs);
+        let mode = crate::alphabet::detect_seq_mode(&d_seqs, &gc);
+        assert_ne!(mode, SeqMode::Protein);
+    }
+
+    #[test]
+    fn test_audit_malformed_hnex_cycle_and_oob_rejected() {
+        let fasta = ">s1\nACDEFGHIKLMNPQRSTVWY\n>s2\nACDEFGHIKLMNPQRSTVWF\n";
+        let (seqs, _) = parse_sequences_str(fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let valid_hnex = crate::storage::write_hnex_str(&arch);
+
+        // Mutate internal root node 2 to point to itself (cycle) instead of stack-overflowing
+        let cyclic_hnex = valid_hnex.replace("id=2 leaf=false label=\"N0\" left=0 right=1", "id=2 leaf=false label=\"N0\" left=2 right=1");
+        assert!(crate::storage::read_hnex_str(&cyclic_hnex).is_err());
+
+        // Mutate leaf local_seq_idx out of bounds
+        let oob_leaf_hnex = valid_hnex.replace("seq=1;", "seq=99;");
+        assert!(crate::storage::read_hnex_str(&oob_leaf_hnex).is_err());
+
+        // Mutate block length past num_columns
+        let oob_blk_hnex = valid_hnex.replace("col_len=20", "col_len=9999");
+        assert!(crate::storage::read_hnex_str(&oob_blk_hnex).is_err());
+    }
+
+    #[test]
+    fn test_audit_hybrid_subnormal_canon_scalar() {
+        for &bits in &[
+            1u64,                       // smallest positive subnormal 2^-1074
+            0x0000_0000_0000_1234u64,   // mid subnormal
+            0x000f_ffff_ffff_ffffu64,   // largest positive subnormal
+            0x8000_0000_0000_0005u64,   // negative subnormal
+        ] {
+            let orig = f64::from_bits(bits);
+            assert!(orig != 0.0 && orig.abs() < f64::MIN_POSITIVE);
+            let mut m = orig;
+            let mut e = 0i32;
+            crate::hybrid::canon_scalar(&mut m, &mut e);
+            assert!(
+                (1.0..2.0).contains(&m.abs()),
+                "Normalized mantissa {} out of [1, 2) for subnormal {:x}",
+                m,
+                bits
+            );
+            // Reconstruct via two-step power-of-2 scaling so subnormal exponent underflow doesn't zero out early
+            let reconstructed = m * 2.0f64.powi(e + 600) * 2.0f64.powi(-600);
+            assert_eq!(
+                reconstructed.to_bits(),
+                orig.to_bits(),
+                "Subnormal canon_scalar lost precision: got {:x}, expected {:x}",
+                reconstructed.to_bits(),
+                orig.to_bits()
+            );
+        }
     }
 }

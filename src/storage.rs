@@ -79,7 +79,7 @@ extern "C" {
         idx: c_int,
         val: *const c_char,
         n_bytes: c_int,
-        destructor: isize,
+        destructor: SqliteDestructor,
     ) -> c_int;
     fn sqlite3_bind_null(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
     fn sqlite3_column_int64(stmt: *mut sqlite3_stmt, col: c_int) -> i64;
@@ -89,7 +89,13 @@ extern "C" {
     fn sqlite3_column_type(stmt: *mut sqlite3_stmt, col: c_int) -> c_int;
 }
 
-const SQLITE_TRANSIENT: isize = -1;
+type SqliteDestructor = Option<unsafe extern "C" fn(*mut c_void)>;
+
+#[inline]
+fn sqlite_transient() -> SqliteDestructor {
+    // SQLITE_TRANSIENT is `((sqlite3_destructor_type)-1)` in sqlite3.h
+    unsafe { std::mem::transmute::<isize, SqliteDestructor>(-1) }
+}
 
 pub(super) struct SqliteDb {
     raw: *mut sqlite3,
@@ -116,9 +122,14 @@ impl SqliteDb {
         let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut raw, flags, std::ptr::null()) };
         if rc != SQLITE_OK {
             let msg = if !raw.is_null() {
-                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)) }
-                    .to_string_lossy()
-                    .into_owned();
+                let err_ptr = unsafe { sqlite3_errmsg(raw) };
+                let s = if err_ptr.is_null() {
+                    format!("sqlite3_open_v2 failed with rc={rc}")
+                } else {
+                    unsafe { CStr::from_ptr(err_ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                };
                 unsafe { sqlite3_close_v2(raw) };
                 s
             } else {
@@ -130,9 +141,17 @@ impl SqliteDb {
     }
 
     fn err_msg(&self) -> String {
-        unsafe { CStr::from_ptr(sqlite3_errmsg(self.raw)) }
-            .to_string_lossy()
-            .into_owned()
+        if self.raw.is_null() {
+            return "SQLite handle is null".to_string();
+        }
+        let err_ptr = unsafe { sqlite3_errmsg(self.raw) };
+        if err_ptr.is_null() {
+            "SQLite unknown error (null errmsg)".to_string()
+        } else {
+            unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 
     pub(super) fn exec(&self, sql: &str) -> Result<(), String> {
@@ -163,17 +182,24 @@ impl SqliteDb {
     }
 
     pub(super) fn prepare<'a>(&'a self, sql: &str) -> Result<SqliteStmt<'a>, String> {
+        let n_bytes = c_int::try_from(sql.len())
+            .map_err(|_| format!("SQL statement length {} exceeds SQLite c_int limit", sql.len()))?;
         let mut raw_stmt: *mut sqlite3_stmt = std::ptr::null_mut();
         let rc = unsafe {
             sqlite3_prepare_v2(
                 self.raw,
                 sql.as_ptr() as *const c_char,
-                sql.len() as c_int,
+                n_bytes,
                 &mut raw_stmt,
                 std::ptr::null_mut(),
             )
         };
         if rc != SQLITE_OK || raw_stmt.is_null() {
+            if !raw_stmt.is_null() {
+                unsafe {
+                    sqlite3_finalize(raw_stmt);
+                }
+            }
             return Err(format!("SQLite prepare error ({rc}): {}", self.err_msg()));
         }
         Ok(SqliteStmt {
@@ -226,13 +252,15 @@ impl<'a> SqliteStmt<'a> {
     }
 
     pub(super) fn bind_text(&self, idx: c_int, val: &str) -> Result<(), String> {
+        let n_bytes = c_int::try_from(val.len())
+            .map_err(|_| format!("Text bind({idx}) length {} exceeds SQLite 2 GiB limit", val.len()))?;
         let ptr = if val.is_empty() {
-            b"\0".as_ptr() as *const c_char
+            c"".as_ptr()
         } else {
             val.as_ptr() as *const c_char
         };
         let rc = unsafe {
-            sqlite3_bind_text(self.raw, idx, ptr, val.len() as c_int, SQLITE_TRANSIENT)
+            sqlite3_bind_text(self.raw, idx, ptr, n_bytes, sqlite_transient())
         };
         if rc != SQLITE_OK {
             return Err(format!("SQLite bind_text({idx}): {}", self.db.err_msg()));
@@ -242,7 +270,11 @@ impl<'a> SqliteStmt<'a> {
 
     pub(super) fn bind_opt_i64(&self, idx: c_int, val: Option<usize>) -> Result<(), String> {
         match val {
-            Some(v) => self.bind_i64(idx, v as i64),
+            Some(v) => {
+                let iv = i64::try_from(v)
+                    .map_err(|_| format!("SQLite bind_opt_i64({idx}) overflow: {v}"))?;
+                self.bind_i64(idx, iv)
+            }
             None => {
                 let rc = unsafe { sqlite3_bind_null(self.raw, idx) };
                 if rc != SQLITE_OK {
@@ -287,15 +319,17 @@ impl<'a> SqliteStmt<'a> {
         unsafe { sqlite3_column_int64(self.raw, col) }
     }
 
-    pub(super) fn col_usize(&self, col: c_int) -> usize {
-        unsafe { sqlite3_column_int64(self.raw, col) }.max(0) as usize
+    pub(super) fn col_usize(&self, col: c_int) -> Result<usize, String> {
+        let raw_v = unsafe { sqlite3_column_int64(self.raw, col) };
+        usize::try_from(raw_v)
+            .map_err(|_| format!("Invalid negative or out-of-range integer {raw_v} at column {col}"))
     }
 
-    pub(super) fn col_opt_usize(&self, col: c_int) -> Option<usize> {
+    pub(super) fn col_opt_usize(&self, col: c_int) -> Result<Option<usize>, String> {
         if unsafe { sqlite3_column_type(self.raw, col) } == SQLITE_NULL {
-            None
+            Ok(None)
         } else {
-            Some(self.col_usize(col))
+            self.col_usize(col).map(Some)
         }
     }
 
@@ -637,28 +671,292 @@ impl HierarchicalArchive {
 }
 
 /// Compute leaf descendant masks `desc[node_id][local_seq_idx]` for a component's tree.
+fn validate_component_against_seqs(
+    comp: &ArchComponent,
+    seqs_by_id: &HashMap<usize, &ArchSeq>,
+    mode: SeqMode,
+) -> Result<(), String> {
+    let m = comp.seq_ids.len();
+    let step = token_step(mode);
+    let mut seq_lens = Vec::with_capacity(m);
+    for (loc, &sid) in comp.seq_ids.iter().enumerate() {
+        let Some(&seq) = seqs_by_id.get(&sid) else {
+            return Err(format!(
+                "Component {} references missing seq_id={sid} at local_seq_idx={loc}",
+                comp.comp_id
+            ));
+        };
+        if !seq.raw_seq.is_ascii() {
+            return Err(format!(
+                "Sequence '{}' (seq_id={sid}) contains non-ASCII bytes in raw_seq",
+                seq.name
+            ));
+        }
+        let req_bytes = seq
+            .seq_len
+            .checked_mul(step)
+            .ok_or_else(|| format!("Sequence '{}' length overflow", seq.name))?;
+        if seq.raw_seq.len() < req_bytes {
+            return Err(format!(
+                "Sequence '{}' raw_seq byte length {} is shorter than seq_len*step={req_bytes}",
+                seq.name,
+                seq.raw_seq.len()
+            ));
+        }
+        seq_lens.push(seq.seq_len);
+    }
+
+    let mut node_by_id: HashMap<usize, usize> = HashMap::with_capacity(comp.tree_nodes.len());
+    for (idx, rec) in comp.tree_nodes.iter().enumerate() {
+        if node_by_id.insert(rec.node_id, idx).is_some() {
+            return Err(format!(
+                "Duplicate node_id={} in component {}",
+                rec.node_id, comp.comp_id
+            ));
+        }
+    }
+
+    if m > 0 {
+        if comp.tree_nodes.is_empty() {
+            return Err(format!(
+                "Component {} has {m} sequences but empty tree_nodes",
+                comp.comp_id
+            ));
+        }
+        if !node_by_id.contains_key(&comp.root_node_id) {
+            return Err(format!(
+                "Component {} root_node_id={} is missing from tree_nodes",
+                comp.comp_id, comp.root_node_id
+            ));
+        }
+    }
+
+    let mut seen_leaf = vec![false; m];
+    for rec in &comp.tree_nodes {
+        if rec.is_leaf {
+            if rec.left_node_id.is_some() || rec.right_node_id.is_some() {
+                return Err(format!(
+                    "Leaf node_id={} in component {} cannot have child pointers",
+                    rec.node_id, comp.comp_id
+                ));
+            }
+            let Some(loc) = rec.local_seq_idx else {
+                return Err(format!(
+                    "Leaf node_id={} in component {} is missing local_seq_idx",
+                    rec.node_id, comp.comp_id
+                ));
+            };
+            if loc >= m {
+                return Err(format!(
+                    "Leaf node_id={} in component {} has out-of-bounds local_seq_idx={loc} (m={m})",
+                    rec.node_id, comp.comp_id
+                ));
+            }
+            if seen_leaf[loc] {
+                return Err(format!(
+                    "Duplicate leaf local_seq_idx={loc} in component {}",
+                    comp.comp_id
+                ));
+            }
+            seen_leaf[loc] = true;
+        } else {
+            if rec.local_seq_idx.is_some() {
+                return Err(format!(
+                    "Internal node_id={} in component {} cannot have local_seq_idx",
+                    rec.node_id, comp.comp_id
+                ));
+            }
+            let (Some(lid), Some(rid)) = (rec.left_node_id, rec.right_node_id) else {
+                return Err(format!(
+                    "Internal node_id={} in component {} is missing left/right child",
+                    rec.node_id, comp.comp_id
+                ));
+            };
+            if lid == rid || lid == rec.node_id || rid == rec.node_id {
+                return Err(format!(
+                    "Invalid self-loop or duplicate child on node_id={} in component {}",
+                    rec.node_id, comp.comp_id
+                ));
+            }
+            if !node_by_id.contains_key(&lid) || !node_by_id.contains_key(&rid) {
+                return Err(format!(
+                    "Internal node_id={} in component {} references nonexistent child ({lid}, {rid})",
+                    rec.node_id, comp.comp_id
+                ));
+            }
+        }
+    }
+
+    // 3-color iterative DFS acyclicity & tree-uniqueness check across all nodes
+    let mut color = vec![0u8; comp.tree_nodes.len()]; // 0=unvisited, 1=visiting, 2=done
+    let mut in_degree = vec![0usize; comp.tree_nodes.len()];
+    for start_idx in 0..comp.tree_nodes.len() {
+        if color[start_idx] != 0 {
+            continue;
+        }
+        let mut stack: Vec<(usize, bool)> = vec![(start_idx, false)];
+        while let Some((u_idx, exiting)) = stack.pop() {
+            if exiting {
+                color[u_idx] = 2;
+                continue;
+            }
+            if color[u_idx] == 1 {
+                return Err(format!(
+                    "Cycle detected in component {} tree_nodes at node_id={}",
+                    comp.comp_id, comp.tree_nodes[u_idx].node_id
+                ));
+            }
+            if color[u_idx] == 2 {
+                continue;
+            }
+            color[u_idx] = 1;
+            stack.push((u_idx, true));
+            let rec = &comp.tree_nodes[u_idx];
+            if !rec.is_leaf {
+                for cid in [rec.left_node_id.unwrap(), rec.right_node_id.unwrap()] {
+                    let c_idx = node_by_id[&cid];
+                    in_degree[c_idx] += 1;
+                    if in_degree[c_idx] > 1 {
+                        return Err(format!(
+                            "DAG / shared child node_id={cid} in component {} tree_nodes",
+                            comp.comp_id
+                        ));
+                    }
+                    if color[c_idx] == 1 {
+                        return Err(format!(
+                            "Cycle detected in component {} tree_nodes involving node_id={cid}",
+                            comp.comp_id
+                        ));
+                    }
+                    if color[c_idx] == 0 {
+                        stack.push((c_idx, false));
+                    }
+                }
+            }
+        }
+    }
+
+    if m > 0 && seen_leaf.iter().any(|&present| !present) {
+        return Err(format!(
+            "Component {} tree_nodes does not cover all {m} component leaves",
+            comp.comp_id
+        ));
+    }
+
+    for blk in &comp.blocks {
+        let col_end = blk
+            .col_start
+            .checked_add(blk.col_len)
+            .ok_or_else(|| format!("Block {} col_start+col_len overflow", blk.block_id))?;
+        if col_end > comp.num_columns {
+            return Err(format!(
+                "Block {} span {}..{} exceeds component {} num_columns={}",
+                blk.block_id, blk.col_start, col_end, comp.comp_id, comp.num_columns
+            ));
+        }
+        if !comp.tree_nodes.is_empty() && !node_by_id.contains_key(&blk.owner_node_id) {
+            return Err(format!(
+                "Block {} in component {} references unknown owner_node_id={}",
+                blk.block_id, comp.comp_id, blk.owner_node_id
+            ));
+        }
+        for seg in &blk.segments {
+            if seg.local_seq_idx >= m {
+                return Err(format!(
+                    "Block {} segment local_seq_idx={} out of bounds (m={m})",
+                    blk.block_id, seg.local_seq_idx
+                ));
+            }
+            if comp.seq_ids[seg.local_seq_idx] != seg.seq_id {
+                return Err(format!(
+                    "Block {} segment seq_id={} mismatches component seq_ids[{}]={}",
+                    blk.block_id,
+                    seg.seq_id,
+                    seg.local_seq_idx,
+                    comp.seq_ids[seg.local_seq_idx]
+                ));
+            }
+            if seg.end_pos < seg.start_pos || seg.end_pos - seg.start_pos != blk.col_len {
+                return Err(format!(
+                    "Block {} segment span {}..{} does not match col_len={}",
+                    blk.block_id, seg.start_pos, seg.end_pos, blk.col_len
+                ));
+            }
+            if seg.end_pos > seq_lens[seg.local_seq_idx] {
+                return Err(format!(
+                    "Block {} segment end_pos={} exceeds sequence length {}",
+                    blk.block_id, seg.end_pos, seq_lens[seg.local_seq_idx]
+                ));
+            }
+        }
+    }
+
+    for hb in &comp.horizon_bubbles {
+        for &(loc, st, len) in hb.left_intervals.iter().chain(hb.right_intervals.iter()) {
+            if loc >= m {
+                return Err(format!(
+                    "HorizonBubble interval local_seq_idx={loc} out of bounds (m={m})"
+                ));
+            }
+            let end = st
+                .checked_add(len)
+                .ok_or_else(|| "HorizonBubble interval overflow".to_string())?;
+            if end > seq_lens[loc] {
+                return Err(format!(
+                    "HorizonBubble interval {st}..{end} exceeds sequence length {}",
+                    seq_lens[loc]
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+impl HierarchicalArchive {
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seqs_by_id: HashMap<usize, &ArchSeq> = HashMap::with_capacity(self.seqs.len());
+        for s in &self.seqs {
+            if seqs_by_id.insert(s.seq_id, s).is_some() {
+                return Err(format!("Duplicate seq_id={} in archive", s.seq_id));
+            }
+        }
+        for comp in &self.components {
+            validate_component_against_seqs(comp, &seqs_by_id, self.mode)?;
+        }
+        Ok(())
+    }
+}
+
 fn compute_leaf_descendants(tree_nodes: &[TreeNodeRecord], m: usize) -> Vec<Vec<bool>> {
+    if tree_nodes.is_empty() {
+        return Vec::new();
+    }
     let mut node_by_id: HashMap<usize, usize> = HashMap::with_capacity(tree_nodes.len());
     let mut max_id = 0usize;
     for (idx, rec) in tree_nodes.iter().enumerate() {
         node_by_id.insert(rec.node_id, idx);
         max_id = max_id.max(rec.node_id);
     }
-    let n_slots = max_id + 1;
+    let n_slots = max_id.saturating_add(1);
     let mut desc = vec![vec![false; m]; n_slots];
-    let mut done = vec![false; n_slots];
+    let mut state = vec![0u8; n_slots]; // 0=unvisited, 1=visiting, 2=done
 
     fn fill(
         node_id: usize,
         node_by_id: &HashMap<usize, usize>,
         tree_nodes: &[TreeNodeRecord],
         desc: &mut [Vec<bool>],
-        done: &mut [bool],
+        state: &mut [u8],
     ) {
-        if done[node_id] {
+        if node_id >= state.len() || state[node_id] != 0 {
             return;
         }
-        let rec = &tree_nodes[node_by_id[&node_id]];
+        let Some(&idx) = node_by_id.get(&node_id) else {
+            return;
+        };
+        state[node_id] = 1;
+        let rec = &tree_nodes[idx];
         if rec.is_leaf {
             if let Some(loc) = rec.local_seq_idx {
                 if loc < desc[node_id].len() {
@@ -667,25 +965,29 @@ fn compute_leaf_descendants(tree_nodes: &[TreeNodeRecord], m: usize) -> Vec<Vec<
             }
         } else {
             if let Some(lid) = rec.left_node_id {
-                fill(lid, node_by_id, tree_nodes, desc, done);
-                let l_row = desc[lid].clone();
-                for (dst, src) in desc[node_id].iter_mut().zip(l_row.iter()) {
-                    *dst |= *src;
+                if lid < desc.len() {
+                    fill(lid, node_by_id, tree_nodes, desc, state);
+                    let l_row = desc[lid].clone();
+                    for (dst, src) in desc[node_id].iter_mut().zip(l_row.iter()) {
+                        *dst |= *src;
+                    }
                 }
             }
             if let Some(rid) = rec.right_node_id {
-                fill(rid, node_by_id, tree_nodes, desc, done);
-                let r_row = desc[rid].clone();
-                for (dst, src) in desc[node_id].iter_mut().zip(r_row.iter()) {
-                    *dst |= *src;
+                if rid < desc.len() {
+                    fill(rid, node_by_id, tree_nodes, desc, state);
+                    let r_row = desc[rid].clone();
+                    for (dst, src) in desc[node_id].iter_mut().zip(r_row.iter()) {
+                        *dst |= *src;
+                    }
                 }
             }
         }
-        done[node_id] = true;
+        state[node_id] = 2;
     }
 
     for rec in tree_nodes {
-        fill(rec.node_id, &node_by_id, tree_nodes, &mut desc, &mut done);
+        fill(rec.node_id, &node_by_id, tree_nodes, &mut desc, &mut state);
     }
     desc
 }
@@ -796,16 +1098,16 @@ fn nexus_safe_label(s: &str) -> String {
 /// Escape attribute string so NO `;`, `[`, `]`, `"`, `%`, CR, or LF appears unencoded inside `BEGIN HOMOLOGY;`.
 fn hnex_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'%' => out.push_str("%25"),
-            b'"' => out.push_str("%22"),
-            b';' => out.push_str("%3B"),
-            b'[' => out.push_str("%5B"),
-            b']' => out.push_str("%5D"),
-            b'\n' => out.push_str("%0A"),
-            b'\r' => out.push_str("%0D"),
-            _ => out.push(b as char),
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '"' => out.push_str("%22"),
+            ';' => out.push_str("%3B"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(ch),
         }
     }
     out
@@ -1180,6 +1482,7 @@ fn req_opt_usize(m: &HashMap<String, String>, k: &str) -> Result<Option<usize>, 
 }
 
 pub fn read_hnex_str(text: &str) -> Result<HierarchicalArchive, String> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut in_homology = false;
     let mut saw_meta = false;
     let mut format_version = 1u32;
@@ -1347,7 +1650,7 @@ pub fn read_hnex_str(text: &str) -> Result<HierarchicalArchive, String> {
         comp.blocks.sort_by_key(|b| b.block_id);
     }
 
-    Ok(HierarchicalArchive {
+    let arch = HierarchicalArchive {
         format_version,
         mode,
         mito_tga_trp,
@@ -1356,7 +1659,9 @@ pub fn read_hnex_str(text: &str) -> Result<HierarchicalArchive, String> {
         net_cohort_gain_nats,
         seqs,
         components: comps.into_values().collect(),
-    })
+    };
+    arch.validate()?;
+    Ok(arch)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1644,11 +1949,11 @@ fn load_hdb_component(
     if !st_c.step_row()? {
         return Err(format!("Component {comp_id} not found in .hdb"));
     }
-    let root_node_id = st_c.col_usize(0);
-    let num_columns = st_c.col_usize(1);
-    let num_global_fine_cols = st_c.col_usize(2);
-    let num_clade_local_cols = st_c.col_usize(3);
-    let num_lineage_private_cols = st_c.col_usize(4);
+    let root_node_id = st_c.col_usize(0)?;
+    let num_columns = st_c.col_usize(1)?;
+    let num_global_fine_cols = st_c.col_usize(2)?;
+    let num_clade_local_cols = st_c.col_usize(3)?;
+    let num_lineage_private_cols = st_c.col_usize(4)?;
     let mean_core_posterior = st_c.col_f64(5);
     let seq_ids_csv = st_c.col_text(6);
     let newick_tree = st_c.col_text(7);
@@ -1668,14 +1973,14 @@ fn load_hdb_component(
     st_n.bind_i64(1, comp_id as i64)?;
     while st_n.step_row()? {
         tree_nodes.push(TreeNodeRecord {
-            node_id: st_n.col_usize(0),
+            node_id: st_n.col_usize(0)?,
             is_leaf: st_n.col_i64(1) != 0,
             label: st_n.col_text(2),
-            left_node_id: st_n.col_opt_usize(3),
-            right_node_id: st_n.col_opt_usize(4),
+            left_node_id: st_n.col_opt_usize(3)?,
+            right_node_id: st_n.col_opt_usize(4)?,
             len_left: st_n.col_f64(5),
             len_right: st_n.col_f64(6),
-            local_seq_idx: st_n.col_opt_usize(7),
+            local_seq_idx: st_n.col_opt_usize(7)?,
         });
     }
 
@@ -1689,14 +1994,14 @@ fn load_hdb_component(
         st_b.bind_i64(2, w_lo as i64)?;
         st_b.bind_i64(3, w_hi as i64)?;
         while st_b.step_row()? {
-            let bid = st_b.col_usize(0);
+            let bid = st_b.col_usize(0)?;
             blk_idx_by_id.insert(bid, blocks.len());
             blocks.push(CollinearBlock {
                 block_id: bid,
-                col_start: st_b.col_usize(1),
-                col_len: st_b.col_usize(2),
+                col_start: st_b.col_usize(1)?,
+                col_len: st_b.col_usize(2)?,
                 scale: str_to_scale(&st_b.col_text(3))?,
-                owner_node_id: st_b.col_usize(4),
+                owner_node_id: st_b.col_usize(4)?,
                 segments: Vec::new(),
                 fine_posteriors: parse_f64_csv(&st_b.col_text(5))?,
                 bubble_posteriors: parse_f64_csv(&st_b.col_text(6))?,
@@ -1709,13 +2014,13 @@ fn load_hdb_component(
         st_s.bind_i64(2, w_lo as i64)?;
         st_s.bind_i64(3, w_hi as i64)?;
         while st_s.step_row()? {
-            let bid = st_s.col_usize(0);
+            let bid = st_s.col_usize(0)?;
             if let Some(&idx) = blk_idx_by_id.get(&bid) {
                 blocks[idx].segments.push(BlockSegment {
-                    local_seq_idx: st_s.col_usize(1),
-                    seq_id: st_s.col_usize(2),
-                    start_pos: st_s.col_usize(3),
-                    end_pos: st_s.col_usize(4),
+                    local_seq_idx: st_s.col_usize(1)?,
+                    seq_id: st_s.col_usize(2)?,
+                    start_pos: st_s.col_usize(3)?,
+                    end_pos: st_s.col_usize(4)?,
                 });
             }
         }
@@ -1725,14 +2030,14 @@ fn load_hdb_component(
         )?;
         st_b.bind_i64(1, comp_id as i64)?;
         while st_b.step_row()? {
-            let bid = st_b.col_usize(0);
+            let bid = st_b.col_usize(0)?;
             blk_idx_by_id.insert(bid, blocks.len());
             blocks.push(CollinearBlock {
                 block_id: bid,
-                col_start: st_b.col_usize(1),
-                col_len: st_b.col_usize(2),
+                col_start: st_b.col_usize(1)?,
+                col_len: st_b.col_usize(2)?,
                 scale: str_to_scale(&st_b.col_text(3))?,
-                owner_node_id: st_b.col_usize(4),
+                owner_node_id: st_b.col_usize(4)?,
                 segments: Vec::new(),
                 fine_posteriors: parse_f64_csv(&st_b.col_text(5))?,
                 bubble_posteriors: parse_f64_csv(&st_b.col_text(6))?,
@@ -1743,13 +2048,13 @@ fn load_hdb_component(
         )?;
         st_s.bind_i64(1, comp_id as i64)?;
         while st_s.step_row()? {
-            let bid = st_s.col_usize(0);
+            let bid = st_s.col_usize(0)?;
             if let Some(&idx) = blk_idx_by_id.get(&bid) {
                 blocks[idx].segments.push(BlockSegment {
-                    local_seq_idx: st_s.col_usize(1),
-                    seq_id: st_s.col_usize(2),
-                    start_pos: st_s.col_usize(3),
-                    end_pos: st_s.col_usize(4),
+                    local_seq_idx: st_s.col_usize(1)?,
+                    seq_id: st_s.col_usize(2)?,
+                    start_pos: st_s.col_usize(3)?,
+                    end_pos: st_s.col_usize(4)?,
                 });
             }
         }
@@ -1762,14 +2067,14 @@ fn load_hdb_component(
     st_hb.bind_i64(1, comp_id as i64)?;
     while st_hb.step_row()? {
         horizon_bubbles.push(HorizonBubbleReport {
-            tree_merge_step: st_hb.col_usize(0),
-            split_node_id: st_hb.col_usize(1),
-            left_node_id: st_hb.col_usize(2),
-            right_node_id: st_hb.col_usize(3),
-            left_clade_size: st_hb.col_usize(4),
-            right_clade_size: st_hb.col_usize(5),
-            left_col_span: st_hb.col_usize(6),
-            right_col_span: st_hb.col_usize(7),
+            tree_merge_step: st_hb.col_usize(0)?,
+            split_node_id: st_hb.col_usize(1)?,
+            left_node_id: st_hb.col_usize(2)?,
+            right_node_id: st_hb.col_usize(3)?,
+            left_clade_size: st_hb.col_usize(4)?,
+            right_clade_size: st_hb.col_usize(5)?,
+            left_col_span: st_hb.col_usize(6)?,
+            right_col_span: st_hb.col_usize(7)?,
             left_intervals: parse_intervals(&st_hb.col_text(8))?,
             right_intervals: parse_intervals(&st_hb.col_text(9))?,
             dominant_biophys_class: st_hb.col_opt_text(10),
@@ -1787,9 +2092,9 @@ fn load_hdb_component(
     while st_fs.step_row()? {
         frameshifts_repaired.push(FrameshiftEvent {
             seq_id: st_fs.col_text(0),
-            approx_codon_pos: st_fs.col_usize(1),
-            nt_pos: st_fs.col_usize(2),
-            phase_shift: st_fs.col_usize(3) as u8,
+            approx_codon_pos: st_fs.col_usize(1)?,
+            nt_pos: st_fs.col_usize(2)?,
+            phase_shift: st_fs.col_usize(3)? as u8,
             mdl_gain_nats: st_fs.col_f64(4),
         });
     }
@@ -1856,12 +2161,12 @@ pub fn read_hdb_file(path: &Path) -> Result<HierarchicalArchive, String> {
     )?;
     while st_s.step_row()? {
         seqs.push(ArchSeq {
-            seq_id: st_s.col_usize(0),
+            seq_id: st_s.col_usize(0)?,
             name: st_s.col_text(1),
-            comp_id: st_s.col_usize(2),
-            local_seq_idx: st_s.col_usize(3),
-            orig_offset: st_s.col_usize(4),
-            seq_len: st_s.col_usize(5),
+            comp_id: st_s.col_usize(2)?,
+            local_seq_idx: st_s.col_usize(3)?,
+            orig_offset: st_s.col_usize(4)?,
+            seq_len: st_s.col_usize(5)?,
             raw_seq: st_s.col_text(6),
         });
     }
@@ -1869,14 +2174,14 @@ pub fn read_hdb_file(path: &Path) -> Result<HierarchicalArchive, String> {
     let mut comp_ids = Vec::new();
     let st_cid = db.prepare("SELECT comp_id FROM components ORDER BY comp_id;")?;
     while st_cid.step_row()? {
-        comp_ids.push(st_cid.col_usize(0));
+        comp_ids.push(st_cid.col_usize(0)?);
     }
     let mut components = Vec::with_capacity(comp_ids.len());
     for cid in comp_ids {
         components.push(load_hdb_component(&db, cid, None)?);
     }
 
-    Ok(HierarchicalArchive {
+    let arch = HierarchicalArchive {
         format_version,
         mode,
         mito_tga_trp,
@@ -1885,20 +2190,27 @@ pub fn read_hdb_file(path: &Path) -> Result<HierarchicalArchive, String> {
         net_cohort_gain_nats,
         seqs,
         components,
-    })
+    };
+    arch.validate()?;
+    Ok(arch)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_hdb_file(path: &Path) -> bool {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map_or(false, |e| e.eq_ignore_ascii_case("hdb") || e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
-    {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("hdb")
+            || e.eq_ignore_ascii_case("sdb")
+            || e.eq_ignore_ascii_case("sqlite")
+            || e.eq_ignore_ascii_case("db")
+    }) {
         return true;
     }
-    if let Ok(bytes) = fs::read(path) {
-        return bytes.starts_with(b"SQLite format 3\0");
+    if let Ok(mut f) = fs::File::open(path) {
+        use std::io::Read;
+        let mut magic = [0u8; 16];
+        if f.read_exact(&mut magic).is_ok() {
+            return &magic == b"SQLite format 3\0";
+        }
     }
     false
 }
@@ -2525,6 +2837,7 @@ pub fn subset_archive(
     arch: &HierarchicalArchive,
     spec: &SubsetSpec,
 ) -> Result<HierarchicalArchive, String> {
+    arch.validate()?;
     let seqs_by_id: HashMap<usize, &ArchSeq> =
         arch.seqs.iter().map(|s| (s.seq_id, s)).collect();
 
@@ -2661,11 +2974,11 @@ pub fn subset_hdb_file(path: &Path, spec: &SubsetSpec) -> Result<HierarchicalArc
         if !st_r.step_row()? {
             return Err(format!("Sequence '{r_seq}' not found in .hdb"));
         }
-        let r_sid = st_r.col_usize(0);
-        let r_cid = st_r.col_usize(1);
-        let r_loc = st_r.col_usize(2);
-        let r_off = st_r.col_usize(3);
-        let r_len = st_r.col_usize(4);
+        let r_sid = st_r.col_usize(0)?;
+        let r_cid = st_r.col_usize(1)?;
+        let r_loc = st_r.col_usize(2)?;
+        let r_off = st_r.col_usize(3)?;
+        let r_len = st_r.col_usize(4)?;
         if let Some(cid) = spec.component_id {
             if cid != r_cid {
                 return Err(format!("Sequence '{r_seq}' belongs to component {r_cid}, not {cid}"));
@@ -2691,10 +3004,10 @@ pub fn subset_hdb_file(path: &Path, spec: &SubsetSpec) -> Result<HierarchicalArc
         let mut col_min = usize::MAX;
         let mut col_max = 0usize;
         while st_sp.step_row()? {
-            let cs = st_sp.col_usize(0);
-            let _cl = st_sp.col_usize(1);
-            let ss = st_sp.col_usize(2);
-            let se = st_sp.col_usize(3);
+            let cs = st_sp.col_usize(0)?;
+            let _cl = st_sp.col_usize(1)?;
+            let ss = st_sp.col_usize(2)?;
+            let se = st_sp.col_usize(3)?;
             let off_lo = q_lo.saturating_sub(ss);
             let off_hi = q_hi.min(se) - ss;
             col_min = col_min.min(cs + off_lo);
@@ -2731,15 +3044,15 @@ pub fn subset_hdb_file(path: &Path, spec: &SubsetSpec) -> Result<HierarchicalArc
                 st_loc_sid.bind_i64(1, r_cid as i64)?;
                 st_loc_sid.bind_i64(2, loc as i64)?;
                 if st_loc_sid.step_row()? {
-                    let partner_sid = st_loc_sid.col_usize(0);
+                    let partner_sid = st_loc_sid.col_usize(0)?;
                     st_sp2.reset()?;
                     st_sp2.bind_i64(1, partner_sid as i64)?;
                     st_sp2.bind_i64(2, st as i64)?;
                     st_sp2.bind_i64(3, (st + len) as i64)?;
                     while st_sp2.step_row()? {
-                        let cs = st_sp2.col_usize(0);
-                        let ss = st_sp2.col_usize(1);
-                        let se = st_sp2.col_usize(2);
+                        let cs = st_sp2.col_usize(0)?;
+                        let ss = st_sp2.col_usize(1)?;
+                        let se = st_sp2.col_usize(2)?;
                         let off_lo = st.saturating_sub(ss);
                         let off_hi = (st + len).min(se) - ss;
                         col_min = col_min.min(cs + off_lo);
@@ -2760,7 +3073,7 @@ pub fn subset_hdb_file(path: &Path, spec: &SubsetSpec) -> Result<HierarchicalArc
         let mut cids = Vec::new();
         let st_cid = db.prepare("SELECT comp_id FROM components ORDER BY comp_id;")?;
         while st_cid.step_row()? {
-            cids.push(st_cid.col_usize(0));
+            cids.push(st_cid.col_usize(0)?);
         }
         cids
     };
@@ -2771,12 +3084,12 @@ pub fn subset_hdb_file(path: &Path, spec: &SubsetSpec) -> Result<HierarchicalArc
     let total_comps = {
         let st = db.prepare("SELECT COUNT(*) FROM components;")?;
         st.step_row()?;
-        st.col_usize(0)
+        st.col_usize(0)?
     };
     let total_seqs = {
         let st = db.prepare("SELECT COUNT(*) FROM sequences;")?;
         st.step_row()?;
-        st.col_usize(0)
+        st.col_usize(0)?
     };
 
     let st_cseqs = db.prepare(
@@ -2792,17 +3105,18 @@ pub fn subset_hdb_file(path: &Path, spec: &SubsetSpec) -> Result<HierarchicalArc
         st_cseqs.bind_i64(1, cid as i64)?;
         while st_cseqs.step_row()? {
             comp_seqs.push(ArchSeq {
-                seq_id: st_cseqs.col_usize(0),
+                seq_id: st_cseqs.col_usize(0)?,
                 name: st_cseqs.col_text(1),
-                comp_id: st_cseqs.col_usize(2),
-                local_seq_idx: st_cseqs.col_usize(3),
-                orig_offset: st_cseqs.col_usize(4),
-                seq_len: st_cseqs.col_usize(5),
+                comp_id: st_cseqs.col_usize(2)?,
+                local_seq_idx: st_cseqs.col_usize(3)?,
+                orig_offset: st_cseqs.col_usize(4)?,
+                seq_len: st_cseqs.col_usize(5)?,
                 raw_seq: st_cseqs.col_text(6),
             });
         }
         let seqs_by_id: HashMap<usize, &ArchSeq> =
             comp_seqs.iter().map(|s| (s.seq_id, s)).collect();
+        validate_component_against_seqs(&comp, &seqs_by_id, mode)?;
 
         let new_cid = out_comps.len();
         if let Some((c2, mut s2)) =
