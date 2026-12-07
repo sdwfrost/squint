@@ -1094,3 +1094,67 @@ pub fn extract_reference_homologous_pairs(
     }
     pairs
 }
+
+/// Strip leading and trailing `X`/`x` padding characters from unaligned protein sequences
+/// (e.g., PalmDB / RdRp-scan fragments padded with terminal `XXX...` flanks) while preserving
+/// internal `X` residues and never emptying an all-`X` sequence.
+///
+/// When `ref_aligned` is provided (for `--eval-ref`), leading/trailing `X`/`x` residues (ignoring
+/// gap characters `-`/`.`) are replaced with `-` in the reference alignment so homologous pair
+/// coordinates remain synchronized with the trimmed sequences.
+///
+/// Returns `(num_sequences_trimmed, total_terminal_x_removed)`.
+pub fn trim_terminal_x_in_place(
+    seqs: &mut [RawSeq],
+    ref_aligned: Option<&mut [(String, Vec<u8>)]>,
+) -> (usize, usize) {
+    let mut n_trimmed_seqs = 0usize;
+    let mut total_removed = 0usize;
+
+    for s in seqs.iter_mut() {
+        let bytes = &s.raw_bytes;
+        let first = bytes.iter().position(|&b| !b.eq_ignore_ascii_case(&b'X'));
+        let last = bytes.iter().rposition(|&b| !b.eq_ignore_ascii_case(&b'X'));
+        if let (Some(lo), Some(hi)) = (first, last) {
+            let trimmed_len = hi + 1 - lo;
+            if trimmed_len < bytes.len() {
+                total_removed += bytes.len() - trimmed_len;
+                n_trimmed_seqs += 1;
+                s.raw_bytes = bytes[lo..=hi].to_vec();
+            }
+        }
+    }
+
+    if let Some(refs) = ref_aligned {
+        for (_, aln) in refs.iter_mut() {
+            let has_non_x = aln
+                .iter()
+                .any(|&b| b != b'-' && b != b'.' && !b.eq_ignore_ascii_case(&b'X'));
+            if !has_non_x {
+                continue;
+            }
+            for b in aln.iter_mut() {
+                if *b == b'-' || *b == b'.' {
+                    continue;
+                }
+                if b.eq_ignore_ascii_case(&b'X') {
+                    *b = b'-';
+                } else {
+                    break;
+                }
+            }
+            for b in aln.iter_mut().rev() {
+                if *b == b'-' || *b == b'.' {
+                    continue;
+                }
+                if b.eq_ignore_ascii_case(&b'X') {
+                    *b = b'-';
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    (n_trimmed_seqs, total_removed)
+}

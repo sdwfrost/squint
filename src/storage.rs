@@ -4115,3 +4115,472 @@ pub fn inspect_archive_summary(arch: &HierarchicalArchive) -> String {
     }
     s
 }
+
+// -----------------------------------------------------------------------------
+// Contiguous Alignable Island Extraction (`squint islands`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct IslandsSpec {
+    pub component_id: Option<usize>,
+    /// If true, include only `GlobalFine` islands; if false, include both `GlobalFine` and `CladeLocalFine`.
+    pub global_core_only: bool,
+    /// Minimum number of alignable (`GlobalFine`/`CladeLocalFine`) columns in an island.
+    pub min_cols: usize,
+    /// Minimum number of participating taxa in an island.
+    pub min_taxa: usize,
+    /// Minimum mean `fine_posterior` across the island's alignable columns.
+    pub min_pcore: f64,
+    /// Maximum number of intervening `LineagePrivate` columns to bridge between two adjacent islands
+    /// sharing the same `(scale, owner_node_id)`. Default 0 = strictly contiguous alignable runs.
+    /// When `drop_private_cols` is true, this bound is applied to the maximum per-taxon insertion
+    /// length across participating taxa (avoiding sparse `N_taxa * insertion_len` column inflation),
+    /// and bridged non-qualifying columns are omitted from the emitted island MSA.
+    pub max_gap_cols: usize,
+    /// When true, bridge non-qualifying insertion blocks (e.g. single-taxon `LineagePrivate` loops,
+    /// and subclade `CladeLocalFine` insertions when `global_core_only` is true) up to `max_gap_cols`
+    /// per participating taxon, and omit those non-qualifying columns when rendering each island MSA.
+    pub drop_private_cols: bool,
+}
+
+impl Default for IslandsSpec {
+    fn default() -> Self {
+        Self {
+            component_id: None,
+            global_core_only: false,
+            min_cols: 1,
+            min_taxa: 2,
+            min_pcore: 0.0,
+            max_gap_cols: 0,
+            drop_private_cols: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IslandTaxonSpan {
+    pub seq_name: String,
+    /// 1-based inclusive start coordinate in token units (aa for Protein, nt for DNA/Hybrid, codon for Codon).
+    pub token_start_1based: usize,
+    /// 1-based inclusive end coordinate in token units.
+    pub token_end_1based: usize,
+    /// 0-based half-open start coordinate in residue/nucleotide characters (for BED).
+    pub char_start_0based: usize,
+    /// 0-based half-open end coordinate in residue/nucleotide characters (for BED).
+    pub char_end_0based: usize,
+    pub aligned_seq: String,
+    pub unaligned_seq: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlignableIsland {
+    pub island_id: usize,
+    pub comp_id: usize,
+    pub scale: ColumnScale,
+    pub owner_node_id: usize,
+    pub owner_label: String,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub num_cols: usize,
+    pub num_alignable_cols: usize,
+    pub num_taxa: usize,
+    pub mean_fine_posterior: f64,
+    pub mean_coding_posterior: f64,
+    pub taxa: Vec<IslandTaxonSpan>,
+}
+
+/// Extract contiguous alignable islands (`GlobalFine` and optionally `CladeLocalFine`)
+/// from a `HierarchicalArchive`, merging adjacent collinear blocks of identical `(scale, owner_node_id)`
+/// and optionally bridging small intervening `LineagePrivate` insertion runs up to `spec.max_gap_cols`.
+pub fn extract_alignable_islands(
+    arch: &HierarchicalArchive,
+    spec: &IslandsSpec,
+) -> Vec<AlignableIsland> {
+    let seqs_by_id: HashMap<usize, &ArchSeq> = arch.seqs.iter().map(|s| (s.seq_id, s)).collect();
+    let step = token_step(arch.mode);
+    let gap_tok = if arch.mode == SeqMode::Codon { "---" } else { "-" };
+    let miss_tok = if arch.mode == SeqMode::Codon { "..." } else { "." };
+
+    let mut islands = Vec::new();
+
+    for comp in &arch.components {
+        if let Some(cid) = spec.component_id {
+            if comp.comp_id != cid {
+                continue;
+            }
+        }
+        if comp.blocks.is_empty() {
+            continue;
+        }
+
+        let node_labels: HashMap<usize, &str> = comp
+            .tree_nodes
+            .iter()
+            .map(|n| (n.node_id, n.label.as_str()))
+            .collect();
+
+        let is_qualifying = |b: &CollinearBlock| -> bool {
+            match b.scale {
+                ColumnScale::GlobalFine => true,
+                ColumnScale::CladeLocalFine => !spec.global_core_only,
+                ColumnScale::LineagePrivate => false,
+            }
+        };
+
+        // Pass 1: collect maximal strictly contiguous qualifying runs with identical (scale, owner_node_id)
+        let mut runs: Vec<(usize, usize, ColumnScale, usize)> = Vec::new();
+        let mut bi = 0usize;
+        while bi < comp.blocks.len() {
+            let blk = &comp.blocks[bi];
+            if !is_qualifying(blk) {
+                bi += 1;
+                continue;
+            }
+            let sc = blk.scale;
+            let owner = blk.owner_node_id;
+            let start_bi = bi;
+            let mut end_bi = bi;
+            while end_bi + 1 < comp.blocks.len() {
+                let nxt = &comp.blocks[end_bi + 1];
+                if is_qualifying(nxt) && nxt.scale == sc && nxt.owner_node_id == owner {
+                    end_bi += 1;
+                } else {
+                    break;
+                }
+            }
+            runs.push((start_bi, end_bi, sc, owner));
+            bi = end_bi + 1;
+        }
+
+        // Pass 2: optionally bridge intervening non-qualifying blocks between two runs
+        // sharing the exact same (scale, owner_node_id).
+        // - Default (`drop_private_cols == false`): only `LineagePrivate` blocks belonging to
+        //   participating taxa count toward `max_gap_cols` (total bridged sparse columns).
+        // - `drop_private_cols == true`: any non-qualifying insertion block (`!is_qualifying(b)`)
+        //   may be bridged when the maximum per-taxon inserted length across participating taxa
+        //   is `<= spec.max_gap_cols`, and those non-qualifying columns are omitted during MSA rendering.
+        let mut merged_runs: Vec<(usize, usize, ColumnScale, usize)> = Vec::with_capacity(runs.len());
+        for run in runs {
+            if let Some(prev) = merged_runs.last_mut() {
+                if prev.2 == run.2 && prev.3 == run.3 {
+                    let gap_slice = &comp.blocks[(prev.1 + 1)..run.0];
+                    let gap_allowed = if spec.drop_private_cols {
+                        gap_slice.iter().all(|b| !is_qualifying(b))
+                    } else {
+                        gap_slice
+                            .iter()
+                            .all(|b| b.scale == ColumnScale::LineagePrivate)
+                    };
+                    if gap_allowed {
+                        let mut island_taxa: HashSet<usize> = HashSet::new();
+                        for b in &comp.blocks[prev.0..=prev.1] {
+                            if is_qualifying(b) {
+                                for s in &b.segments {
+                                    island_taxa.insert(s.local_seq_idx);
+                                }
+                            }
+                        }
+                        for b in &comp.blocks[run.0..=run.1] {
+                            if is_qualifying(b) {
+                                for s in &b.segments {
+                                    island_taxa.insert(s.local_seq_idx);
+                                }
+                            }
+                        }
+                        let gap_metric: usize = if spec.drop_private_cols {
+                            let mut per_taxon_ins: HashMap<usize, usize> = HashMap::new();
+                            for b in gap_slice {
+                                for s in &b.segments {
+                                    if island_taxa.contains(&s.local_seq_idx) {
+                                        *per_taxon_ins.entry(s.local_seq_idx).or_insert(0) +=
+                                            b.col_len;
+                                    }
+                                }
+                            }
+                            per_taxon_ins.values().copied().max().unwrap_or(0)
+                        } else {
+                            gap_slice
+                                .iter()
+                                .filter(|b| {
+                                    b.segments
+                                        .iter()
+                                        .any(|s| island_taxa.contains(&s.local_seq_idx))
+                                })
+                                .map(|b| b.col_len)
+                                .sum()
+                        };
+                        if gap_metric <= spec.max_gap_cols {
+                            prev.1 = run.1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            merged_runs.push(run);
+        }
+
+        let m = comp.seq_ids.len();
+        for (start_bi, end_bi, scale, owner_node_id) in merged_runs {
+            let run_blocks = &comp.blocks[start_bi..=end_bi];
+            let col_start = run_blocks.first().map(|b| b.col_start).unwrap_or(0);
+            let col_end = run_blocks
+                .last()
+                .map(|b| b.col_start + b.col_len)
+                .unwrap_or(col_start);
+            let num_cols = col_end.saturating_sub(col_start);
+
+            let mut num_alignable_cols = 0usize;
+            let mut sum_p_fine = 0.0f64;
+            let mut sum_p_cod = 0.0f64;
+            let mut n_cod_vals = 0usize;
+
+            let mut qual_present = vec![false; m];
+            let mut min_tok = vec![usize::MAX; m];
+            let mut max_tok = vec![0usize; m];
+
+            for blk in run_blocks {
+                let qual = is_qualifying(blk);
+                if qual {
+                    num_alignable_cols += blk.col_len;
+                    if blk.fine_posteriors.is_empty() {
+                        // Align with `to_ledger` default when omitted in compact archives.
+                        sum_p_fine += blk.col_len as f64;
+                    } else {
+                        for &p in &blk.fine_posteriors {
+                            sum_p_fine += p;
+                        }
+                    }
+                    for &pc in &blk.coding_posteriors {
+                        sum_p_cod += pc;
+                        n_cod_vals += 1;
+                    }
+                }
+                if !spec.drop_private_cols || qual {
+                    for seg in &blk.segments {
+                        if seg.local_seq_idx < m {
+                            if qual {
+                                qual_present[seg.local_seq_idx] = true;
+                            }
+                            min_tok[seg.local_seq_idx] =
+                                min_tok[seg.local_seq_idx].min(seg.start_pos);
+                            max_tok[seg.local_seq_idx] =
+                                max_tok[seg.local_seq_idx].max(seg.end_pos);
+                        }
+                    }
+                }
+            }
+
+            if num_alignable_cols < spec.min_cols {
+                continue;
+            }
+            let mean_fine_posterior = if num_alignable_cols > 0 {
+                sum_p_fine / (num_alignable_cols as f64)
+            } else {
+                0.0
+            };
+            if mean_fine_posterior < spec.min_pcore {
+                continue;
+            }
+            let mean_coding_posterior = if n_cod_vals > 0 {
+                sum_p_cod / (n_cod_vals as f64)
+            } else {
+                0.0
+            };
+
+            let active_taxa: Vec<usize> = (0..m)
+                .filter(|&t| qual_present[t] && min_tok[t] < max_tok[t])
+                .collect();
+            if active_taxa.len() < spec.min_taxa {
+                continue;
+            }
+
+            // Render aligned slices for participating taxa across run_blocks,
+            // skipping any outgroup-only bridged LineagePrivate blocks (zero active taxa)
+            // so islands never contain all-gap columns.
+            let mut rendered_cols = 0usize;
+            let mut aligned_rows: Vec<String> = (0..active_taxa.len())
+                .map(|_| String::with_capacity(num_cols * step))
+                .collect();
+            let mut loc_to_active = vec![usize::MAX; m];
+            for (ai, &loc) in active_taxa.iter().enumerate() {
+                loc_to_active[loc] = ai;
+            }
+            let mut blk_seg_start: Vec<Option<(usize, usize)>> = vec![None; active_taxa.len()];
+            for blk in run_blocks {
+                if spec.drop_private_cols && !is_qualifying(blk) {
+                    continue;
+                }
+                blk_seg_start.fill(None);
+                let mut any_active = false;
+                for seg in &blk.segments {
+                    if seg.local_seq_idx < m {
+                        let ai = loc_to_active[seg.local_seq_idx];
+                        if ai != usize::MAX {
+                            blk_seg_start[ai] = Some((seg.seq_id, seg.start_pos));
+                            any_active = true;
+                        }
+                    }
+                }
+                if !any_active {
+                    continue;
+                }
+                rendered_cols += blk.col_len;
+                for off in 0..blk.col_len {
+                    for ai in 0..active_taxa.len() {
+                        if let Some((sid, st)) = blk_seg_start[ai] {
+                            let s = &seqs_by_id[&sid].raw_seq;
+                            let a = (st + off) * step;
+                            if let Some(tok) = s.get(a..a + step) {
+                                aligned_rows[ai].push_str(tok);
+                            } else {
+                                aligned_rows[ai].push_str(miss_tok);
+                            }
+                        } else {
+                            aligned_rows[ai].push_str(gap_tok);
+                        }
+                    }
+                }
+            }
+            let num_cols = rendered_cols;
+
+            let mut taxa_spans = Vec::with_capacity(active_taxa.len());
+            for (ai, &loc) in active_taxa.iter().enumerate() {
+                let sid = comp.seq_ids[loc];
+                let aseq = seqs_by_id[&sid];
+                let tok_lo = min_tok[loc];
+                let tok_hi = max_tok[loc];
+                let aligned_seq = std::mem::take(&mut aligned_rows[ai]);
+                let unaligned_seq = if spec.drop_private_cols {
+                    aligned_seq.replace('-', "")
+                } else {
+                    aseq.raw_seq
+                        .get((tok_lo * step)..(tok_hi * step))
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let abs_tok_lo = aseq.orig_offset + tok_lo;
+                let abs_tok_hi = aseq.orig_offset + tok_hi;
+                taxa_spans.push(IslandTaxonSpan {
+                    seq_name: aseq.name.clone(),
+                    token_start_1based: abs_tok_lo + 1,
+                    token_end_1based: abs_tok_hi,
+                    char_start_0based: abs_tok_lo * step,
+                    char_end_0based: abs_tok_hi * step,
+                    aligned_seq,
+                    unaligned_seq,
+                });
+            }
+
+            let owner_label = node_labels
+                .get(&owner_node_id)
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| format!("N{owner_node_id}"));
+
+            let island_id = islands.len();
+            islands.push(AlignableIsland {
+                island_id,
+                comp_id: comp.comp_id,
+                scale,
+                owner_node_id,
+                owner_label,
+                col_start,
+                col_end,
+                num_cols,
+                num_alignable_cols,
+                num_taxa: taxa_spans.len(),
+                mean_fine_posterior,
+                mean_coding_posterior,
+                taxa: taxa_spans,
+            });
+        }
+    }
+
+    islands
+}
+
+pub fn write_islands_tsv_str(islands: &[AlignableIsland]) -> String {
+    let mut out = String::from(
+        "island_id\tcomp_id\tscale\towner_clade\tcol_start\tcol_end\tnum_cols\talignable_cols\tnum_taxa\tmean_p_core\tmean_p_cod\tspans_1based\n",
+    );
+    for isl in islands {
+        let spans: Vec<String> = isl
+            .taxa
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}:{}-{}",
+                    t.seq_name,
+                    t.char_start_0based + 1,
+                    t.char_end_0based
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{}\n",
+            isl.island_id,
+            isl.comp_id,
+            scale_to_str(isl.scale),
+            isl.owner_label,
+            isl.col_start,
+            isl.col_end,
+            isl.num_cols,
+            isl.num_alignable_cols,
+            isl.num_taxa,
+            isl.mean_fine_posterior,
+            isl.mean_coding_posterior,
+            spans.join(";"),
+        ));
+    }
+    out
+}
+
+pub fn write_islands_bed_str(islands: &[AlignableIsland]) -> String {
+    let mut out = String::new();
+    for isl in islands {
+        let score = (isl.mean_fine_posterior.clamp(0.0, 1.0) * 1000.0).round() as usize;
+        let name = format!(
+            "island_{:03}_comp{}_{}_{}",
+            isl.island_id,
+            isl.comp_id,
+            scale_to_str(isl.scale),
+            isl.owner_label
+        );
+        for t in &isl.taxa {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t+\n",
+                t.seq_name, t.char_start_0based, t.char_end_0based, name, score
+            ));
+        }
+    }
+    out
+}
+
+pub fn write_single_island_fasta_str(island: &AlignableIsland) -> String {
+    let mut out = String::new();
+    let sc = scale_to_str(island.scale);
+    for t in &island.taxa {
+        out.push_str(&format!(
+            ">{} island={} comp={} scale={} clade={} pos={}..{} cols={}..{} p_core={:.4}\n{}\n",
+            t.seq_name,
+            island.island_id,
+            island.comp_id,
+            sc,
+            island.owner_label,
+            t.char_start_0based + 1,
+            t.char_end_0based,
+            island.col_start,
+            island.col_end,
+            island.mean_fine_posterior,
+            t.aligned_seq,
+        ));
+    }
+    out
+}
+
+pub fn write_islands_fasta_str(islands: &[AlignableIsland]) -> String {
+    let mut out = String::new();
+    for isl in islands {
+        out.push_str(&write_single_island_fasta_str(isl));
+    }
+    out
+}

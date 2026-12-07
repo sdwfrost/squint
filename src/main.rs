@@ -4,27 +4,29 @@ use std::path::Path;
 use std::process;
 use std::time::Instant;
 
-use squint::alphabet::{parse_sequences_str, GeneticCode, SeqMode};
+use squint::alphabet::{parse_sequences_str, trim_terminal_x_in_place, GeneticCode, SeqMode};
 use squint::ancestors::{
     reconstruct_ancestors, write_ancestors_fasta_str, write_ancestors_profiles_tsv_str,
     AncestorsOptions,
 };
 use squint::{evaluate_against_reference_msa, parse_region_spec_str};
-use squint::multiseq::analyze_unaligned_cohort_with_gcode;
+use squint::multiseq::{analyze_unaligned_cohort_with_gcode, ColumnScale};
 use squint::storage::{
-    inspect_archive_summary, is_hdb_file, read_archive_auto,
-    subset_archive, subset_hdb_file, write_flat_fasta_file, write_hdb_file,
-    write_hnex_file, HierarchicalArchive, SubsetSpec,
+    extract_alignable_islands, inspect_archive_summary, is_hdb_file, read_archive_auto,
+    read_hnex_str, subset_archive, subset_hdb_file, write_flat_fasta_file, write_hdb_file,
+    write_hnex_file, write_islands_bed_str, write_islands_fasta_str, write_islands_tsv_str,
+    write_single_island_fasta_str, HierarchicalArchive, IslandsSpec, SubsetSpec,
 };
 
 fn print_usage() {
     eprintln!(
         "SQUINT v0.1.0 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
-           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb|-] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [-T threads] [--eval-ref]\n  \
+           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb|-] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [--trim-terminal-x] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [-T threads] [--eval-ref]\n  \
            squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [--component id] [--scale all|global-core] [-T threads]\n  \
            squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
            squint subset  <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
+           squint islands|blocks <in.hdb|in.hnex|in.fa|in.nex> [-o out.tsv|out.bed|out.json|out.fa|-] [--format tsv|bed|json|fasta] [--out-dir dir] [--scale all|global-core] [--component id] [--min-cols N] [--min-taxa N] [--min-pcore F] [--max-gap-cols N] [--drop-private] [--trim-terminal-x] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [-T threads]\n  \
            squint inspect <in.hdb|in.hnex>\n"
     );
 }
@@ -367,6 +369,308 @@ fn cmd_ancestors(args: &[String]) {
     }
 }
 
+fn cmd_islands(args: &[String]) {
+    let mut in_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut format_opt: Option<String> = None;
+    let mut mode_opt: Option<SeqMode> = None;
+    let mut gcode_opt: Option<GeneticCode> = None;
+    let mut threads: Option<usize> = None;
+    let mut trim_terminal_x = false;
+    let mut spec = IslandsSpec::default();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                let flag = args[i].clone();
+                out_path = Some(require_arg(args, &mut i, &flag).to_string());
+            }
+            "--out-dir" => {
+                out_dir = Some(require_arg(args, &mut i, "--out-dir").to_string());
+            }
+            "--format" | "-f" => {
+                let flag = args[i].clone();
+                format_opt = Some(require_arg(args, &mut i, &flag).to_ascii_lowercase());
+            }
+            "--component" => {
+                let v = require_arg(args, &mut i, "--component");
+                spec.component_id = Some(v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("Invalid --component '{v}': {e}");
+                    process::exit(1);
+                }));
+            }
+            "--scale" => {
+                let v = require_arg(args, &mut i, "--scale");
+                match v {
+                    "all" => spec.global_core_only = false,
+                    "global-core" => spec.global_core_only = true,
+                    other => {
+                        eprintln!("Invalid --scale '{other}'. Expected all|global-core.");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--min-cols" => {
+                let v = require_arg(args, &mut i, "--min-cols");
+                spec.min_cols = v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("Invalid --min-cols '{v}': {e}");
+                    process::exit(1);
+                });
+            }
+            "--min-taxa" => {
+                let v = require_arg(args, &mut i, "--min-taxa");
+                let parsed = v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("Invalid --min-taxa '{v}': {e}");
+                    process::exit(1);
+                });
+                if parsed == 0 {
+                    eprintln!("Invalid --min-taxa '{v}': expected >= 1.");
+                    process::exit(1);
+                }
+                spec.min_taxa = parsed;
+            }
+            "--min-pcore" => {
+                let v = require_arg(args, &mut i, "--min-pcore");
+                let parsed = v.parse::<f64>().unwrap_or_else(|e| {
+                    eprintln!("Invalid --min-pcore '{v}': {e}");
+                    process::exit(1);
+                });
+                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                    eprintln!("Invalid --min-pcore '{v}': expected finite value in [0.0, 1.0].");
+                    process::exit(1);
+                }
+                spec.min_pcore = parsed;
+            }
+            "--max-gap-cols" => {
+                let v = require_arg(args, &mut i, "--max-gap-cols");
+                spec.max_gap_cols = v.parse::<usize>().unwrap_or_else(|e| {
+                    eprintln!("Invalid --max-gap-cols '{v}': {e}");
+                    process::exit(1);
+                });
+            }
+            "--drop-private" => {
+                spec.drop_private_cols = true;
+            }
+            "--trim-terminal-x" => {
+                trim_terminal_x = true;
+            }
+            "--mode" => {
+                let m = require_arg(args, &mut i, "--mode");
+                mode_opt = match m.to_ascii_lowercase().as_str() {
+                    "auto" => None,
+                    "codon" => Some(SeqMode::Codon),
+                    "protein" | "aa" => Some(SeqMode::Protein),
+                    "dna" | "nt" => Some(SeqMode::Dna),
+                    "hybrid" | "exon-intron" | "codon+dna" => Some(SeqMode::Hybrid),
+                    other => {
+                        eprintln!("Unknown mode '{other}'. Expected auto|codon|protein|dna|hybrid.");
+                        process::exit(1);
+                    }
+                };
+            }
+            "--gcode" | "--genetic-code" => {
+                let flag = args[i].clone();
+                let g = require_arg(args, &mut i, &flag);
+                gcode_opt = GeneticCode::parse_spec(g).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+            }
+            "-T" | "--threads" => {
+                let flag = args[i].clone();
+                let v = require_arg(args, &mut i, &flag);
+                threads = Some(parse_threads_arg(v, &flag));
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            arg if !arg.starts_with('-') && in_path.is_none() => {
+                in_path = Some(arg.to_string());
+            }
+            other => {
+                eprintln!("Unrecognized islands argument: {other}");
+                print_usage();
+                process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(ip) = in_path else {
+        eprintln!(
+            "Usage: squint islands <in.hdb|in.hnex|in.fa|in.nex> [-o out.tsv|out.bed|out.json|out.fa] [--format tsv|bed|json|fasta] [--out-dir dir] [--scale all|global-core] [--min-cols N] [--min-taxa N] [--min-pcore F] [--max-gap-cols N]"
+        );
+        process::exit(1);
+    };
+
+    // Validate output format upfront before loading/aligning or creating --out-dir files.
+    let fmt = format_opt.unwrap_or_else(|| {
+        if let Some(ref op) = out_path {
+            let ext = Path::new(op)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            match ext.as_str() {
+                "bed" => "bed".to_string(),
+                "json" => "json".to_string(),
+                "fa" | "fasta" | "fna" | "faa" => "fasta".to_string(),
+                _ => "tsv".to_string(),
+            }
+        } else {
+            "tsv".to_string()
+        }
+    });
+    if !matches!(fmt.as_str(), "tsv" | "bed" | "fasta" | "fa" | "json") {
+        eprintln!("Invalid --format '{fmt}'. Expected tsv|bed|json|fasta.");
+        process::exit(1);
+    }
+
+    init_rayon_pool(threads);
+
+    let t0 = Instant::now();
+    let in_p = Path::new(&ip);
+    let arch = if is_hdb_file(in_p) {
+        match read_archive_auto(in_p) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("Failed reading archive '{ip}': {e}");
+                process::exit(1);
+            }
+        }
+    } else {
+        let content = match fs::read_to_string(in_p) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Failed reading '{ip}': {e}");
+                process::exit(1);
+            }
+        };
+        if content.to_ascii_uppercase().contains("BEGIN HOMOLOGY;") {
+            match read_hnex_str(&content) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("Failed parsing .hnex '{ip}': {e}");
+                    process::exit(1);
+                }
+            }
+        } else {
+            let (mut raw_seqs, _) = parse_sequences_str(&content);
+            if raw_seqs.is_empty() {
+                eprintln!("No sequences found in '{ip}'.");
+                process::exit(1);
+            }
+            if trim_terminal_x {
+                let (n_tr, n_x) = trim_terminal_x_in_place(&mut raw_seqs, None);
+                if n_tr > 0 {
+                    eprintln!(
+                        "  [Trim Terminal X] Stripped {n_x} flanking 'X' residues across {n_tr}/{} sequences.",
+                        raw_seqs.len()
+                    );
+                }
+            }
+            let ledger = analyze_unaligned_cohort_with_gcode(&raw_seqs, mode_opt, gcode_opt);
+            HierarchicalArchive::from_ledger(&ledger)
+        }
+    };
+
+    let islands = extract_alignable_islands(&arch, &spec);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let n_global = islands
+        .iter()
+        .filter(|x| x.scale == ColumnScale::GlobalFine)
+        .count();
+    let n_clade = islands
+        .iter()
+        .filter(|x| x.scale == ColumnScale::CladeLocalFine)
+        .count();
+    let total_aln_cols: usize = islands.iter().map(|x| x.num_alignable_cols).sum();
+
+    eprintln!(
+        "[squint islands] has_alignable_regions={} | islands={} [GlobalFine={}, CladeLocal={}] | alignable_cols={} | components={} | time={:.1} ms",
+        !islands.is_empty(),
+        islands.len(),
+        n_global,
+        n_clade,
+        total_aln_cols,
+        arch.components.len(),
+        elapsed_ms,
+    );
+
+    if let Some(ref dir) = out_dir {
+        let dp = Path::new(dir);
+        if let Err(e) = fs::create_dir_all(dp) {
+            eprintln!("Failed creating output directory '{dir}': {e}");
+            process::exit(1);
+        }
+        let summary_tsv = dp.join("islands.tsv");
+        if let Err(e) = fs::write(&summary_tsv, write_islands_tsv_str(&islands)) {
+            eprintln!("Failed writing '{}': {e}", summary_tsv.display());
+            process::exit(1);
+        }
+        for isl in &islands {
+            let sc = match isl.scale {
+                ColumnScale::GlobalFine => "GlobalFine",
+                ColumnScale::CladeLocalFine => "CladeLocalFine",
+                ColumnScale::LineagePrivate => "LineagePrivate",
+            };
+            let clean_clade: String = isl
+                .owner_label
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let fname = format!(
+                "island_{:03}_comp{}_{}_{}.fa",
+                isl.island_id, isl.comp_id, sc, clean_clade
+            );
+            let fp = dp.join(fname);
+            if let Err(e) = fs::write(&fp, write_single_island_fasta_str(isl)) {
+                eprintln!("Failed writing '{}': {e}", fp.display());
+                process::exit(1);
+            }
+        }
+        eprintln!(
+            "[squint islands] wrote {} island FASTA file(s) + islands.tsv -> {}",
+            islands.len(),
+            dp.display()
+        );
+    }
+
+    let rendered = match fmt.as_str() {
+        "tsv" => write_islands_tsv_str(&islands),
+        "bed" => write_islands_bed_str(&islands),
+        "fasta" | "fa" => write_islands_fasta_str(&islands),
+        "json" => serde_json::to_string_pretty(&islands).unwrap_or_else(|e| {
+            eprintln!("Failed serializing islands JSON: {e}");
+            process::exit(1);
+        }),
+        other => {
+            eprintln!("Invalid --format '{other}'. Expected tsv|bed|json|fasta.");
+            process::exit(1);
+        }
+    };
+
+    if let Some(ref op) = out_path {
+        if op == "-" {
+            print!("{rendered}");
+        } else if let Err(e) = fs::write(op, rendered) {
+            eprintln!("Failed writing '{op}': {e}");
+            process::exit(1);
+        }
+    } else if out_dir.is_none() {
+        print!("{rendered}");
+    }
+}
+
 fn cmd_inspect(args: &[String]) {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
@@ -405,6 +709,10 @@ fn main() {
             cmd_subset(&args[2..]);
             return;
         }
+        "islands" | "blocks" => {
+            cmd_islands(&args[2..]);
+            return;
+        }
         "inspect" => {
             cmd_inspect(&args[2..]);
             return;
@@ -427,6 +735,7 @@ fn main() {
     let mut gcode_opt: Option<GeneticCode> = None;
     let mut threads: Option<usize> = None;
     let mut eval_ref = false;
+    let mut trim_terminal_x = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -503,6 +812,9 @@ fn main() {
             "--eval-ref" => {
                 eval_ref = true;
             }
+            "--trim-terminal-x" => {
+                trim_terminal_x = true;
+            }
             arg if !arg.starts_with('-') && input_path.is_none() => {
                 input_path = Some(arg.to_string());
             }
@@ -549,12 +861,26 @@ fn main() {
     };
 
     let t0 = Instant::now();
-    let (raw_seqs, ref_aligned) = parse_sequences_str(&content);
+    let (mut raw_seqs, ref_aligned) = parse_sequences_str(&content);
     drop(content);
-    let ref_aligned = if eval_ref { ref_aligned } else { Vec::new() };
+    let mut ref_aligned = if eval_ref { ref_aligned } else { Vec::new() };
     if raw_seqs.is_empty() {
         eprintln!("No sequences found in '{}'.", in_path);
         process::exit(1);
+    }
+    if trim_terminal_x {
+        let ref_opt = if eval_ref {
+            Some(ref_aligned.as_mut_slice())
+        } else {
+            None
+        };
+        let (n_tr, n_x) = trim_terminal_x_in_place(&mut raw_seqs, ref_opt);
+        if n_tr > 0 {
+            eprintln!(
+                "  [Trim Terminal X] Stripped {n_x} flanking 'X' residues across {n_tr}/{} sequences.",
+                raw_seqs.len()
+            );
+        }
     }
 
     let ledger = analyze_unaligned_cohort_with_gcode(&raw_seqs, mode_opt, gcode_opt);

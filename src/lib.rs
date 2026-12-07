@@ -979,6 +979,35 @@ pub fn reconstruct_ancestors_json_with_tree(
         .map_err(|e| format!("Failed serializing ancestors payload: {e}"))
 }
 
+/// Extracts contiguous alignable islands (`GlobalFine` and optionally `CladeLocalFine`)
+/// from a cached archive and returns a JSON payload for CLI/WASM inspection.
+pub fn extract_islands_json(
+    arch: &storage::HierarchicalArchive,
+    comp_id: i32,
+    global_core_only: bool,
+    min_cols: usize,
+    min_taxa: usize,
+    min_pcore: f64,
+    max_gap_cols: usize,
+) -> Result<String, String> {
+    let spec = storage::IslandsSpec {
+        component_id: if comp_id >= 0 {
+            Some(comp_id as usize)
+        } else {
+            None
+        },
+        global_core_only,
+        min_cols,
+        min_taxa,
+        min_pcore,
+        max_gap_cols,
+        drop_private_cols: false,
+    };
+    let islands = storage::extract_alignable_islands(arch, &spec);
+    serde_json::to_string(&islands)
+        .map_err(|e| format!("Failed serializing alignable islands payload: {e}"))
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub struct WasmSquint {
@@ -1124,6 +1153,30 @@ impl WasmSquint {
             comp_id,
             optimize_branch_lengths,
             Some(fixed_tree_newick),
+        )
+        .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn extract_islands_cached(
+        &self,
+        comp_id: i32,
+        global_core_only: bool,
+        min_cols: usize,
+        min_taxa: usize,
+        min_pcore: f64,
+        max_gap_cols: usize,
+    ) -> Result<String, JsValue> {
+        let arch = self.last_arch.as_ref().ok_or_else(|| {
+            JsValue::from_str("No alignment archive loaded in WASM worker cache.")
+        })?;
+        extract_islands_json(
+            arch,
+            comp_id,
+            global_core_only,
+            min_cols,
+            min_taxa,
+            min_pcore,
+            max_gap_cols,
         )
         .map_err(|e| JsValue::from_str(&e))
     }
@@ -5000,6 +5053,133 @@ ACGTBDHVACGTBDHVACGTACGTACGTBDHVACGTACGTACGA
     }
 
     #[test]
+    fn test_extract_alignable_islands_embedded_and_divergent() {
+        use crate::storage::{
+            extract_alignable_islands, write_islands_bed_str, write_islands_fasta_str,
+            write_islands_tsv_str, HierarchicalArchive, IslandsSpec,
+        };
+
+        // 1. Two conserved protein domains embedded inside unrelated divergent flanks + divergent linker
+        let dom1 = "MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGR";
+        let dom2 = "FWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELKAYKSELEEQL";
+        // Deterministic unrelated non-homologous pseudo-random flank/linker sequences
+        let mk_rand = |mut seed: u64, len: usize| -> String {
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let idx = ((seed >> 33) as usize) % 20;
+                s.push(AA_CHARS[idx] as char);
+            }
+            s
+        };
+        let s1 = format!("{}{}{}{}{}", mk_rand(11, 35), dom1, mk_rand(22, 40), dom2, mk_rand(33, 30));
+        let s2 = format!("{}{}{}{}{}", mk_rand(44, 25), dom1, mk_rand(55, 45), dom2, mk_rand(66, 35));
+        let s3 = format!("{}{}{}{}{}", mk_rand(77, 40), dom1, mk_rand(88, 35), dom2, mk_rand(99, 25));
+        // Also insert a 1-aa private insertion into dom1 in s4 to test max_gap_cols bridging
+        let mut dom1_ins = dom1.to_string();
+        dom1_ins.insert(25, 'W');
+        let s4 = format!("{}{}{}{}{}", mk_rand(111, 30), dom1_ins, mk_rand(222, 38), dom2, mk_rand(333, 28));
+
+        let fasta = format!(">T1\n{s1}\n>T2\n{s2}\n>T3\n{s3}\n>T4\n{s4}\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        assert_eq!(ledger.components.len(), 1);
+        let arch = HierarchicalArchive::from_ledger(&ledger);
+
+        // Strict contiguous islands (min_cols = 10)
+        let strict = extract_alignable_islands(
+            &arch,
+            &IslandsSpec {
+                global_core_only: true,
+                min_cols: 10,
+                ..IslandsSpec::default()
+            },
+        );
+        assert!(
+            strict.len() >= 2,
+            "Expected at least 2 alignable islands for the two embedded domains, got {}",
+            strict.len()
+        );
+        // Verify exact coordinate slicing invariant: raw_seq[char_start0..char_end0] == unaligned_seq
+        let raw_by_name: std::collections::HashMap<_, _> =
+            [("T1", &s1), ("T2", &s2), ("T3", &s3), ("T4", &s4)]
+                .into_iter()
+                .collect();
+        for isl in &strict {
+            assert_eq!(isl.num_taxa, 4);
+            assert!(isl.mean_fine_posterior > 0.8);
+            for t in &isl.taxa {
+                let expected = &raw_by_name[t.seq_name.as_str()][t.char_start_0based..t.char_end_0based];
+                assert_eq!(t.unaligned_seq, expected, "BED/coordinate slice mismatch for {}", t.seq_name);
+                assert_eq!(t.token_start_1based, t.char_start_0based + 1);
+                assert_eq!(t.token_end_1based, t.char_end_0based);
+            }
+        }
+
+        // Bridging max_gap_cols = 2 should stitch dom1 across T4's 1-aa private insertion into 2 islands total
+        let bridged = extract_alignable_islands(
+            &arch,
+            &IslandsSpec {
+                global_core_only: true,
+                min_cols: 10,
+                max_gap_cols: 2,
+                ..IslandsSpec::default()
+            },
+        );
+        assert_eq!(
+            bridged.len(),
+            2,
+            "Bridging <=2 private cols should yield exactly 2 domain islands, got {}",
+            bridged.len()
+        );
+        // Verify formatters emit valid non-empty TSV, BED6, and FASTA
+        let tsv = write_islands_tsv_str(&bridged);
+        let bed = write_islands_bed_str(&bridged);
+        let fa = write_islands_fasta_str(&bridged);
+        assert_eq!(tsv.lines().count(), 3); // header + 2 islands
+        assert_eq!(bed.lines().count(), 8); // 2 islands * 4 taxa
+        assert!(fa.contains("island=0") && fa.contains("island=1"));
+
+        // 2. Completely unrelated sequences must report 0 alignable islands (clean abstention)
+        let decoy_fa = format!(
+            ">D1\n{}\n>D2\n{}\n>D3\n{}\n",
+            mk_rand(1001, 120),
+            mk_rand(2002, 120),
+            mk_rand(3003, 120)
+        );
+        let (d_seqs, _) = parse_sequences_str(&decoy_fa);
+        let d_ledger = analyze_unaligned_cohort(&d_seqs, Some(SeqMode::Protein));
+        let d_arch = HierarchicalArchive::from_ledger(&d_ledger);
+        let d_islands = extract_alignable_islands(&d_arch, &IslandsSpec::default());
+        assert!(
+            d_islands.is_empty(),
+            "Unrelated decoys must yield 0 alignable islands, got {}",
+            d_islands.len()
+        );
+
+        // 3. CladeLocalFine vs GlobalFine filtering on TGFB2 pro-domain
+        let tgfb2_raw =
+            std::fs::read_to_string("docs/examples/tetrapod_tgfb2_prodomain.faa").unwrap();
+        let (t_seqs, _) = parse_sequences_str(&tgfb2_raw);
+        let t_ledger = analyze_unaligned_cohort(&t_seqs, Some(SeqMode::Protein));
+        let t_arch = HierarchicalArchive::from_ledger(&t_ledger);
+        let all_isl = extract_alignable_islands(&t_arch, &IslandsSpec::default());
+        let core_isl = extract_alignable_islands(
+            &t_arch,
+            &IslandsSpec {
+                global_core_only: true,
+                ..IslandsSpec::default()
+            },
+        );
+        assert!(
+            all_isl.len() > core_isl.len(),
+            "Expected CladeLocalFine islands in TGFB2 beyond GlobalFine: all={}, core={}",
+            all_isl.len(),
+            core_isl.len()
+        );
+    }
+
+    #[test]
     fn test_hybrid_banded_corridor_backward_matches_full_grid() {
         use crate::hybrid::{
             candidate_hybrid_regimes, compute_hybrid_ln_path_partition, get_hybrid_global_tables,
@@ -5775,6 +5955,115 @@ ACDEFGHIKL\n";
     }
 
     #[test]
+    fn test_extract_islands_no_allgap_cols_on_outgroup_private_bridge() {
+        use crate::storage::{
+            ArchComponent, ArchSeq, BlockSegment, CollinearBlock, HierarchicalArchive,
+            IslandsSpec, extract_alignable_islands,
+        };
+        use crate::multiseq::{ColumnScale, TreeNodeRecord};
+
+        // Two CladeLocalFine blocks owned by Clade_AB (node 3) separated by an outgroup-only
+        // LineagePrivate block of length 10 owned by O (node 2).
+        // Even with max_gap_cols = 2 (< 10), outgroup-only private cols should NOT prevent
+        // bridging and must NOT inject all-gap columns into the extracted island MSA.
+        let arch = HierarchicalArchive {
+            format_version: 1,
+            mode: SeqMode::Dna,
+            mito_tga_trp: false,
+            genetic_code_id: 1,
+            raw_null_cohort_nats: 0.0,
+            provenance_cohort_nats: 0.0,
+            net_cohort_gain_nats: 0.0,
+            seqs: vec![
+                ArchSeq { seq_id: 0, name: "A".into(), comp_id: 0, local_seq_idx: 0, orig_offset: 0, seq_len: 8, raw_seq: "ACGTACGT".into(), orig_input_seq: None },
+                ArchSeq { seq_id: 1, name: "B".into(), comp_id: 0, local_seq_idx: 1, orig_offset: 0, seq_len: 8, raw_seq: "ACGTACGT".into(), orig_input_seq: None },
+                ArchSeq { seq_id: 2, name: "O".into(), comp_id: 0, local_seq_idx: 2, orig_offset: 0, seq_len: 10, raw_seq: "TTTTTTTTTT".into(), orig_input_seq: None },
+            ],
+            components: vec![ArchComponent {
+                comp_id: 0,
+                seq_ids: vec![0, 1, 2],
+                root_node_id: 4,
+                mean_core_posterior: 0.95,
+                newick_tree: "((A:0.1,B:0.1)Clade_AB:0.2,O:0.2)Root;".into(),
+                tree_nodes: vec![
+                    TreeNodeRecord { node_id: 0, is_leaf: true, label: "A".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(0) },
+                    TreeNodeRecord { node_id: 1, is_leaf: true, label: "B".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(1) },
+                    TreeNodeRecord { node_id: 2, is_leaf: true, label: "O".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(2) },
+                    TreeNodeRecord { node_id: 3, is_leaf: false, label: "Clade_AB".into(), left_node_id: Some(0), right_node_id: Some(1), len_left: 0.1, len_right: 0.1, local_seq_idx: None },
+                    TreeNodeRecord { node_id: 4, is_leaf: false, label: "Root".into(), left_node_id: Some(3), right_node_id: Some(2), len_left: 0.2, len_right: 0.2, local_seq_idx: None },
+                ],
+                num_columns: 18,
+                num_global_fine_cols: 0,
+                num_clade_local_cols: 8,
+                num_lineage_private_cols: 10,
+                blocks: vec![
+                    CollinearBlock {
+                        block_id: 0,
+                        col_start: 0,
+                        col_len: 4,
+                        scale: ColumnScale::CladeLocalFine,
+                        owner_node_id: 3,
+                        fine_posteriors: vec![0.95; 4],
+                        bubble_posteriors: vec![0.0; 4],
+                        coding_posteriors: vec![0.0; 4],
+                        segments: vec![
+                            BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 0, end_pos: 4 },
+                            BlockSegment { local_seq_idx: 1, seq_id: 1, start_pos: 0, end_pos: 4 },
+                        ],
+                    },
+                    CollinearBlock {
+                        block_id: 1,
+                        col_start: 4,
+                        col_len: 10,
+                        scale: ColumnScale::LineagePrivate,
+                        owner_node_id: 2,
+                        fine_posteriors: vec![0.0; 10],
+                        bubble_posteriors: vec![0.0; 10],
+                        coding_posteriors: vec![0.0; 10],
+                        segments: vec![
+                            BlockSegment { local_seq_idx: 2, seq_id: 2, start_pos: 0, end_pos: 10 },
+                        ],
+                    },
+                    CollinearBlock {
+                        block_id: 2,
+                        col_start: 14,
+                        col_len: 4,
+                        scale: ColumnScale::CladeLocalFine,
+                        owner_node_id: 3,
+                        fine_posteriors: vec![0.95; 4],
+                        bubble_posteriors: vec![0.0; 4],
+                        coding_posteriors: vec![0.0; 4],
+                        segments: vec![
+                            BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 4, end_pos: 8 },
+                            BlockSegment { local_seq_idx: 1, seq_id: 1, start_pos: 4, end_pos: 8 },
+                        ],
+                    },
+                ],
+                horizon_bubbles: Vec::new(),
+                frameshifts_repaired: Vec::new(),
+            }],
+        };
+
+        let islands = extract_alignable_islands(
+            &arch,
+            &IslandsSpec {
+                min_cols: 4,
+                min_taxa: 2,
+                max_gap_cols: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(islands.len(), 1, "Outgroup-only private block should bridge cleanly into 1 island");
+        let isl = &islands[0];
+        assert_eq!(isl.num_cols, 8, "Outgroup-only private cols must not inject all-gap columns");
+        assert_eq!(isl.num_alignable_cols, 8);
+        assert_eq!(isl.taxa.len(), 2);
+        for t in &isl.taxa {
+            assert_eq!(t.aligned_seq, "ACGTACGT");
+        }
+    }
+
+    #[test]
     fn test_eval_ref_rejects_duplicate_names_and_handles_protein_stop_star() {
         // 1. Duplicate sequence names in reference or inferred must return None
         let ref_dup = vec![
@@ -6023,5 +6312,246 @@ ACDEFGHIKL\n";
 
         // 6. clear_global_caches must run cleanly without panicking
         crate::clear_global_caches();
+    }
+
+    #[test]
+    fn test_trim_terminal_x_preserves_internal_x_and_eval_ref() {
+        let fasta = "\
+>s1
+--XXXACXDEFXX--
+>s2
+XXXX-ACXDEF-XXX
+>s3
+XXXXX
+";
+        let (mut seqs, mut ref_aln) = parse_sequences_str(fasta);
+        let (n_tr, n_x) = crate::alphabet::trim_terminal_x_in_place(&mut seqs, Some(&mut ref_aln));
+        assert_eq!(n_tr, 2, "Only s1 and s2 should be trimmed (all-X s3 stays intact)");
+        assert_eq!(n_x, 12, "Expected 5 + 7 = 12 terminal X chars removed");
+        assert_eq!(seqs[0].raw_bytes, b"ACXDEF");
+        assert_eq!(seqs[1].raw_bytes, b"ACXDEF");
+        assert_eq!(seqs[2].raw_bytes, b"XXXXX");
+        assert_eq!(ref_aln[0].1, b"-----ACXDEF----");
+        assert_eq!(ref_aln[1].1, b"-----ACXDEF----");
+        assert_eq!(ref_aln[2].1, b"XXXXX");
+    }
+
+    #[test]
+    fn test_extract_islands_drop_private_bridges_sparse_insertions() {
+        use crate::multiseq::{ColumnScale, TreeNodeRecord};
+        use crate::storage::{
+            extract_alignable_islands, ArchComponent, ArchSeq, BlockSegment, CollinearBlock,
+            HierarchicalArchive, IslandsSpec,
+        };
+        // 3 taxa share two GlobalFine blocks (6 aa each) separated by 3 separate single-taxon
+        // LineagePrivate insertions of 3 aa each (total sparse gap = 9 cols, max per-taxon = 3 aa).
+        let arch = HierarchicalArchive {
+            format_version: 1,
+            mode: SeqMode::Protein,
+            mito_tga_trp: false,
+            genetic_code_id: 1,
+            raw_null_cohort_nats: 100.0,
+            provenance_cohort_nats: 50.0,
+            net_cohort_gain_nats: 50.0,
+            seqs: vec![
+                ArchSeq {
+                    seq_id: 0,
+                    name: "A".to_string(),
+                    comp_id: 0,
+                    local_seq_idx: 0,
+                    orig_offset: 0,
+                    seq_len: 15,
+                    raw_seq: "ACDEFGKKKLMNPQR".to_string(),
+                    orig_input_seq: None,
+                },
+                ArchSeq {
+                    seq_id: 1,
+                    name: "B".to_string(),
+                    comp_id: 0,
+                    local_seq_idx: 1,
+                    orig_offset: 0,
+                    seq_len: 15,
+                    raw_seq: "ACDEFGRRRLMNPQR".to_string(),
+                    orig_input_seq: None,
+                },
+                ArchSeq {
+                    seq_id: 2,
+                    name: "C".to_string(),
+                    comp_id: 0,
+                    local_seq_idx: 2,
+                    orig_offset: 0,
+                    seq_len: 15,
+                    raw_seq: "ACDEFGDDDL MNPQR".replace(' ', ""),
+                    orig_input_seq: None,
+                },
+            ],
+            components: vec![ArchComponent {
+                comp_id: 0,
+                root_node_id: 4,
+                num_columns: 21,
+                num_global_fine_cols: 12,
+                num_clade_local_cols: 0,
+                num_lineage_private_cols: 9,
+                mean_core_posterior: 0.95,
+                seq_ids: vec![0, 1, 2],
+                tree_nodes: vec![
+                    TreeNodeRecord {
+                        node_id: 0,
+                        is_leaf: true,
+                        label: "A".to_string(),
+                        left_node_id: None,
+                        right_node_id: None,
+                        len_left: 0.0,
+                        len_right: 0.0,
+                        local_seq_idx: Some(0),
+                    },
+                    TreeNodeRecord {
+                        node_id: 1,
+                        is_leaf: true,
+                        label: "B".to_string(),
+                        left_node_id: None,
+                        right_node_id: None,
+                        len_left: 0.0,
+                        len_right: 0.0,
+                        local_seq_idx: Some(1),
+                    },
+                    TreeNodeRecord {
+                        node_id: 2,
+                        is_leaf: true,
+                        label: "C".to_string(),
+                        left_node_id: None,
+                        right_node_id: None,
+                        len_left: 0.0,
+                        len_right: 0.0,
+                        local_seq_idx: Some(2),
+                    },
+                    TreeNodeRecord {
+                        node_id: 3,
+                        is_leaf: false,
+                        label: "N0".to_string(),
+                        left_node_id: Some(0),
+                        right_node_id: Some(1),
+                        len_left: 0.1,
+                        len_right: 0.1,
+                        local_seq_idx: None,
+                    },
+                    TreeNodeRecord {
+                        node_id: 4,
+                        is_leaf: false,
+                        label: "N1".to_string(),
+                        left_node_id: Some(3),
+                        right_node_id: Some(2),
+                        len_left: 0.1,
+                        len_right: 0.1,
+                        local_seq_idx: None,
+                    },
+                ],
+                blocks: vec![
+                    CollinearBlock {
+                        block_id: 0,
+                        col_start: 0,
+                        col_len: 6,
+                        scale: ColumnScale::GlobalFine,
+                        owner_node_id: 4,
+                        segments: vec![
+                            BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 0, end_pos: 6 },
+                            BlockSegment { local_seq_idx: 1, seq_id: 1, start_pos: 0, end_pos: 6 },
+                            BlockSegment { local_seq_idx: 2, seq_id: 2, start_pos: 0, end_pos: 6 },
+                        ],
+                        fine_posteriors: vec![0.95; 6],
+                        bubble_posteriors: Vec::new(),
+                        coding_posteriors: Vec::new(),
+                    },
+                    CollinearBlock {
+                        block_id: 1,
+                        col_start: 6,
+                        col_len: 3,
+                        scale: ColumnScale::LineagePrivate,
+                        owner_node_id: 0,
+                        segments: vec![BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 6, end_pos: 9 }],
+                        fine_posteriors: Vec::new(),
+                        bubble_posteriors: Vec::new(),
+                        coding_posteriors: Vec::new(),
+                    },
+                    CollinearBlock {
+                        block_id: 2,
+                        col_start: 9,
+                        col_len: 3,
+                        scale: ColumnScale::LineagePrivate,
+                        owner_node_id: 1,
+                        segments: vec![BlockSegment { local_seq_idx: 1, seq_id: 1, start_pos: 6, end_pos: 9 }],
+                        fine_posteriors: Vec::new(),
+                        bubble_posteriors: Vec::new(),
+                        coding_posteriors: Vec::new(),
+                    },
+                    CollinearBlock {
+                        block_id: 3,
+                        col_start: 12,
+                        col_len: 3,
+                        scale: ColumnScale::LineagePrivate,
+                        owner_node_id: 2,
+                        segments: vec![BlockSegment { local_seq_idx: 2, seq_id: 2, start_pos: 6, end_pos: 9 }],
+                        fine_posteriors: Vec::new(),
+                        bubble_posteriors: Vec::new(),
+                        coding_posteriors: Vec::new(),
+                    },
+                    CollinearBlock {
+                        block_id: 4,
+                        col_start: 15,
+                        col_len: 6,
+                        scale: ColumnScale::GlobalFine,
+                        owner_node_id: 4,
+                        segments: vec![
+                            BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 9, end_pos: 15 },
+                            BlockSegment { local_seq_idx: 1, seq_id: 1, start_pos: 9, end_pos: 15 },
+                            BlockSegment { local_seq_idx: 2, seq_id: 2, start_pos: 9, end_pos: 15 },
+                        ],
+                        fine_posteriors: vec![0.95; 6],
+                        bubble_posteriors: Vec::new(),
+                        coding_posteriors: Vec::new(),
+                    },
+                ],
+                newick_tree: "((A:0.1,B:0.1)N0:0.1,C:0.1)N1;".to_string(),
+                horizon_bubbles: Vec::new(),
+                frameshifts_repaired: Vec::new(),
+            }],
+        };
+
+        // Without drop_private_cols: sparse active_gap_cols = 9 > max_gap_cols = 4 => 2 separate 6-aa islands
+        let split_isls = extract_alignable_islands(
+            &arch,
+            &IslandsSpec {
+                global_core_only: true,
+                min_cols: 6,
+                min_taxa: 3,
+                max_gap_cols: 4,
+                drop_private_cols: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(split_isls.len(), 2);
+
+        // With drop_private_cols: max per-taxon gap = 3 <= 4 => 1 dense 12-aa island with private cols omitted!
+        let merged_isls = extract_alignable_islands(
+            &arch,
+            &IslandsSpec {
+                global_core_only: true,
+                min_cols: 10,
+                min_taxa: 3,
+                max_gap_cols: 4,
+                drop_private_cols: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(merged_isls.len(), 1);
+        assert_eq!(merged_isls[0].num_cols, 12);
+        assert_eq!(merged_isls[0].num_alignable_cols, 12);
+        assert_eq!(merged_isls[0].taxa.len(), 3);
+        for t in &merged_isls[0].taxa {
+            assert_eq!(t.aligned_seq, "ACDEFGLMNPQR");
+            assert_eq!(t.unaligned_seq, "ACDEFGLMNPQR");
+            assert_eq!(t.token_start_1based, 1);
+            assert_eq!(t.token_end_1based, 15);
+        }
     }
 }
