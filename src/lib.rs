@@ -6554,4 +6554,213 @@ XXXXX
             assert_eq!(t.token_end_1based, 15);
         }
     }
+
+    #[test]
+    fn test_alignment_sensitivity_presets_and_horizon_bounds() {
+        use crate::multiseq::AlignmentSensitivity;
+
+        let s = AlignmentSensitivity::parse_preset("strict").unwrap();
+        let b = AlignmentSensitivity::parse_preset("balanced").unwrap();
+        let n = AlignmentSensitivity::parse_preset("sensitive").unwrap();
+        let m = AlignmentSensitivity::parse_preset("max-f1").unwrap();
+        assert_eq!(s, AlignmentSensitivity::default());
+        assert!(s.fine_merge_horizon > b.fine_merge_horizon);
+        assert!(b.fine_merge_horizon > n.fine_merge_horizon);
+        assert!(n.fine_merge_horizon > m.fine_merge_horizon);
+        assert!(s.horizon_reentry_cost > b.horizon_reentry_cost);
+        assert!(b.horizon_reentry_cost > n.horizon_reentry_cost);
+        assert!(n.horizon_reentry_cost > m.horizon_reentry_cost);
+        assert_eq!(m.profile_rescue_level, 2);
+        assert!(AlignmentSensitivity::parse_preset("bogus").is_err());
+
+        // Clamping and smooth re-entry coupling on from_horizon
+        let lo = AlignmentSensitivity::from_horizon(0.001);
+        let hi = AlignmentSensitivity::from_horizon(0.999);
+        assert!((lo.fine_merge_horizon - 0.05).abs() < 1e-12);
+        assert!((hi.fine_merge_horizon - 0.95).abs() < 1e-12);
+        assert_eq!(lo.profile_rescue_level, 2);
+        assert_eq!(hi.profile_rescue_level, 1);
+    }
+
+    #[test]
+    fn test_sensitivity_presets_preserve_decoy_isolation_and_increase_recall() {
+        use crate::multiseq::{
+            analyze_unaligned_cohort_with_options, AlignmentSensitivity, CohortHomologyLedger,
+        };
+
+        // Two divergent 4-taxon protein clades sharing conserved motifs + 2 unrelated decoys
+        let clade_a = [
+            "MWVLFGKTDPYCARHNEQISVWLMFGYKPTRDNQCAHEISMWVLFGKTDPYCARHNEQISVWLMFGYKPTRDNQCAHEIS",
+            "MWILFGKTDPYCARHNDQISVWLMFGYKPTRDNQCAHEVSMWILFGKTDPYCARHNDQISVWLMFGYKPTRDNQCAHEVS",
+            "MWVLFGKTDPYCSRHNEQITVWLMFGYKPTRDNQCAHDISMWVLFGKTDPYCSRHNEQITVWLMFGYKPTRDNQCAHDIS",
+            "MWVLYGKTDPYCARHNEQISVWIMFGYKPTRDNQCAHEISMWVLYGKTDPYCARHNEQISVWIMFGYKPTRDNQCAHEIS",
+        ];
+        // Distant sister clade (~38% aa identity to clade_a, preserving key catalytic/core positions)
+        let clade_b = [
+            "MWAVLGKTDPFCNKHADQMSVWLIFGYKPSRDNNCAQEVSMWAVLGKTDPFCNKHADQMSVWLIFGYKPSRDNNCAQEVS",
+            "MWAVLGKTDPFCNKHADQMSVWLLFGYKPSRDNNCAQEVSMWAVLGKTDPFCNKHADQMSVWLLFGYKPSRDNNCAQEVS",
+            "MWAVIGKTDPFCNKHADQMTVWLIFGYKPSRDNNCAQEVSMWAVIGKTDPFCNKHADQMTVWLIFGYKPSRDNNCAQEVS",
+            "MWAVLGKTDPYCNKHADQMSVWLIFGYKPSRDNNCAQEISMWAVLGKTDPYCNKHADQMSVWLIFGYKPSRDNNCAQEIS",
+        ];
+        // Two completely unrelated deterministic pseudo-random decoys (same length)
+        let decoy1 = "PQTKNCWDMHRASEGLVYFIPQRTKNCWDMHRASEGLVYFCPKMTWNRHDSQEGYVLIAFCPKMTWNRHDSQEGYVLIAF";
+        let decoy2 = "CEGNYVKLTPWRHMDFQASICEGNYVKLTPWRHMDFQASIRFHTWMDKPLNEAGVCSYIQRFHTWMDKPLNEAGVCSYIQ";
+
+        let mut seqs: Vec<RawSeq> = Vec::new();
+        for (i, s) in clade_a.iter().enumerate() {
+            seqs.push(RawSeq {
+                id: format!("A{i}"),
+                raw_bytes: s.as_bytes().to_vec(),
+            });
+        }
+        for (i, s) in clade_b.iter().enumerate() {
+            seqs.push(RawSeq {
+                id: format!("B{i}"),
+                raw_bytes: s.as_bytes().to_vec(),
+            });
+        }
+        seqs.push(RawSeq {
+            id: "DEC1".to_string(),
+            raw_bytes: decoy1.as_bytes().to_vec(),
+        });
+        seqs.push(RawSeq {
+            id: "DEC2".to_string(),
+            raw_bytes: decoy2.as_bytes().to_vec(),
+        });
+
+        let count_aligned_pairs = |ledger: &CohortHomologyLedger| -> usize {
+            let mut tot = 0usize;
+            for comp in &ledger.components {
+                if comp.aligned_fasta.is_empty() {
+                    continue;
+                }
+                let l = comp.aligned_fasta[0].1.len();
+                for c in 0..l {
+                    let occ = comp
+                        .aligned_fasta
+                        .iter()
+                        .filter(|(_, s)| s.as_bytes()[c] != b'-')
+                        .count();
+                    if occ >= 2 {
+                        tot += occ * (occ - 1) / 2;
+                    }
+                }
+            }
+            tot
+        };
+
+        let mut prev_pairs = 0usize;
+        for sens in [
+            AlignmentSensitivity::strict(),
+            AlignmentSensitivity::balanced(),
+            AlignmentSensitivity::sensitive(),
+            AlignmentSensitivity::max_f1(),
+        ] {
+            let ledger =
+                analyze_unaligned_cohort_with_options(&seqs, Some(SeqMode::Protein), None, sens);
+            // Both decoys MUST remain isolated from the homologous component at every sensitivity!
+            for comp in &ledger.components {
+                let has_real = comp
+                    .sequence_ids
+                    .iter()
+                    .any(|id| id.starts_with('A') || id.starts_with('B'));
+                let has_dec = comp.sequence_ids.iter().any(|id| id.starts_with("DEC"));
+                assert!(
+                    !(has_real && has_dec),
+                    "Decoy leaked into homologous component under {:?}",
+                    sens
+                );
+            }
+            let pairs = count_aligned_pairs(&ledger);
+            assert!(
+                pairs >= prev_pairs,
+                "Expected non-decreasing aligned pairs across sensitivity ladder: {} < {} for {:?}",
+                pairs,
+                prev_pairs,
+                sens
+            );
+            prev_pairs = pairs;
+        }
+    }
+
+    #[test]
+    fn test_profile_corridor_rescue_preserves_low_complexity_bubble_abstinence() {
+        use crate::multiseq::{analyze_unaligned_cohort_with_options, AlignmentSensitivity};
+
+        // Divergent homologous N/C flanks (~45% aa identity, so profile corridor rescue runs)
+        // separated by an unrelated low-complexity Acidic vs Gly/Pro/Lys IDR bubble (24 vs 32 aa)
+        let flank_l_a = "MWVLFGKTDPYCARHNEQISVWLMFGYKPTRDNQCAHEIS";
+        let flank_r_a = "KPTVWLFMGYDNQCAHEISRMVLFGKTDPYCARHNEQISV";
+        let flank_l_b = "MWAVIGKTDPFCNKHADQMSVWLIFGYKPSRDNNCAQEVS";
+        let flank_r_b = "KPSVWLIFGYDNNCAQEVSRMAVIGKTDPFCNKHADQMSV";
+        let idr_a = "DDEEDDEEDDEEDDEEDDEEDDEE";
+        let idr_b = "GGPPGGKKGGPPGGKKGGPPGGKKGGPPGGKKGGPPGGKKGGPPGGKKGGPPGGKK";
+
+        let mut seqs: Vec<RawSeq> = Vec::new();
+        for i in 0..4 {
+            let mut b = format!("{flank_l_a}{idr_a}{flank_r_a}").into_bytes();
+            if i > 0 {
+                b[i * 3] = b'I';
+            }
+            seqs.push(RawSeq {
+                id: format!("A{i}"),
+                raw_bytes: b,
+            });
+        }
+        for i in 0..4 {
+            let mut b = format!("{flank_l_b}{idr_b}{flank_r_b}").into_bytes();
+            if i > 0 {
+                b[i * 3] = b'L';
+            }
+            seqs.push(RawSeq {
+                id: format!("B{i}"),
+                raw_bytes: b,
+            });
+        }
+
+        let l_nores = analyze_unaligned_cohort_with_options(
+            &seqs,
+            Some(SeqMode::Protein),
+            None,
+            AlignmentSensitivity {
+                profile_rescue_level: 0,
+                ..AlignmentSensitivity::strict()
+            },
+        );
+        let l_strict = analyze_unaligned_cohort_with_options(
+            &seqs,
+            Some(SeqMode::Protein),
+            None,
+            AlignmentSensitivity::strict(),
+        );
+        let l_strong = analyze_unaligned_cohort_with_options(
+            &seqs,
+            Some(SeqMode::Protein),
+            None,
+            AlignmentSensitivity {
+                profile_rescue_level: 2,
+                ..AlignmentSensitivity::strict()
+            },
+        );
+        assert_eq!(l_strict.num_homology_components, 1);
+        let comp = &l_strict.components[0];
+        let nores_gf = l_nores.components[0].num_global_fine_cols;
+        // Both 40-aa conserved flanks (~80 cols) align globally, while profile corridor rescue
+        // (both strict and strong) must add zero false merges inside the unrelated Acidic vs
+        // Gly/Pro/Lys IDR bubble!
+        assert!(
+            comp.num_global_fine_cols >= 74 && comp.num_global_fine_cols < 80 + idr_a.len(),
+            "Expected flanks aligned and IDR bubble unmerged, got {} (no-rescue={})",
+            comp.num_global_fine_cols,
+            nores_gf
+        );
+        assert_eq!(
+            comp.num_global_fine_cols, nores_gf,
+            "Strict profile corridor rescue should add zero false merges inside an unrelated IDR bubble"
+        );
+        assert_eq!(
+            l_strong.components[0].num_global_fine_cols, nores_gf,
+            "Strong profile corridor rescue should add zero false merges inside an unrelated IDR bubble"
+        );
+    }
 }

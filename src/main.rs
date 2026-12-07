@@ -10,7 +10,9 @@ use squint::ancestors::{
     AncestorsOptions,
 };
 use squint::{evaluate_against_reference_msa, parse_region_spec_str};
-use squint::multiseq::{analyze_unaligned_cohort_with_gcode, ColumnScale};
+use squint::multiseq::{
+    analyze_unaligned_cohort_with_options, AlignmentSensitivity, ColumnScale,
+};
 use squint::storage::{
     extract_alignable_islands, inspect_archive_summary, is_hdb_file, read_archive_auto,
     read_hnex_str, subset_archive, subset_hdb_file, write_flat_fasta_file, write_hdb_file,
@@ -22,13 +24,23 @@ fn print_usage() {
     eprintln!(
         "SQUINT v0.1.0 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
-           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb|-] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [--trim-terminal-x] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [-T threads] [--eval-ref]\n  \
+           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb|-] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [--sensitivity strict|balanced|sensitive|max-f1] [--horizon 0.05..0.95] [--no-profile-rescue] [--trim-terminal-x] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [-T threads] [--eval-ref]\n  \
            squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [--component id] [--scale all|global-core] [-T threads]\n  \
            squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
            squint subset  <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
-           squint islands|blocks <in.hdb|in.hnex|in.fa|in.nex> [-o out.tsv|out.bed|out.json|out.fa|-] [--format tsv|bed|json|fasta] [--out-dir dir] [--scale all|global-core] [--component id] [--min-cols N] [--min-taxa N] [--min-pcore F] [--max-gap-cols N] [--drop-private] [--trim-terminal-x] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [-T threads]\n  \
+           squint islands|blocks <in.hdb|in.hnex|in.fa|in.nex> [-o out.tsv|out.bed|out.json|out.fa|-] [--format tsv|bed|json|fasta] [--out-dir dir] [--scale all|global-core] [--component id] [--min-cols N] [--min-taxa N] [--min-pcore F] [--max-gap-cols N] [--drop-private] [--sensitivity strict|balanced|sensitive|max-f1] [--horizon 0.05..0.95] [--no-profile-rescue] [--trim-terminal-x] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [-T threads]\n  \
            squint inspect <in.hdb|in.hnex>\n"
     );
+}
+
+fn parse_horizon_arg(val: &str) -> f64 {
+    match val.parse::<f64>() {
+        Ok(h) if h.is_finite() && (0.05..=0.95).contains(&h) => h,
+        _ => {
+            eprintln!("Invalid --horizon '{val}': expected a float in [0.05, 0.95].");
+            process::exit(1);
+        }
+    }
 }
 
 fn require_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
@@ -378,6 +390,8 @@ fn cmd_islands(args: &[String]) {
     let mut gcode_opt: Option<GeneticCode> = None;
     let mut threads: Option<usize> = None;
     let mut trim_terminal_x = false;
+    let mut sensitivity = AlignmentSensitivity::default();
+    let mut no_profile_rescue = false;
     let mut spec = IslandsSpec::default();
 
     let mut i = 0usize;
@@ -455,6 +469,20 @@ fn cmd_islands(args: &[String]) {
             }
             "--trim-terminal-x" => {
                 trim_terminal_x = true;
+            }
+            "--sensitivity" => {
+                let s = require_arg(args, &mut i, "--sensitivity");
+                sensitivity = AlignmentSensitivity::parse_preset(s).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+            }
+            "--horizon" => {
+                let v = require_arg(args, &mut i, "--horizon");
+                sensitivity = AlignmentSensitivity::from_horizon(parse_horizon_arg(v));
+            }
+            "--no-profile-rescue" => {
+                no_profile_rescue = true;
             }
             "--mode" => {
                 let m = require_arg(args, &mut i, "--mode");
@@ -572,7 +600,15 @@ fn cmd_islands(args: &[String]) {
                     );
                 }
             }
-            let ledger = analyze_unaligned_cohort_with_gcode(&raw_seqs, mode_opt, gcode_opt);
+            if no_profile_rescue {
+                sensitivity.profile_rescue_level = 0;
+            }
+            let ledger = analyze_unaligned_cohort_with_options(
+                &raw_seqs,
+                mode_opt,
+                gcode_opt,
+                sensitivity,
+            );
             HierarchicalArchive::from_ledger(&ledger)
         }
     };
@@ -736,6 +772,8 @@ fn main() {
     let mut threads: Option<usize> = None;
     let mut eval_ref = false;
     let mut trim_terminal_x = false;
+    let mut sensitivity = AlignmentSensitivity::default();
+    let mut no_profile_rescue = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -815,6 +853,20 @@ fn main() {
             "--trim-terminal-x" => {
                 trim_terminal_x = true;
             }
+            "--sensitivity" => {
+                let s = require_arg(&args, &mut i, "--sensitivity");
+                sensitivity = AlignmentSensitivity::parse_preset(s).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+            }
+            "--horizon" => {
+                let v = require_arg(&args, &mut i, "--horizon");
+                sensitivity = AlignmentSensitivity::from_horizon(parse_horizon_arg(v));
+            }
+            "--no-profile-rescue" => {
+                no_profile_rescue = true;
+            }
             arg if !arg.starts_with('-') && input_path.is_none() => {
                 input_path = Some(arg.to_string());
             }
@@ -883,7 +935,10 @@ fn main() {
         }
     }
 
-    let ledger = analyze_unaligned_cohort_with_gcode(&raw_seqs, mode_opt, gcode_opt);
+    if no_profile_rescue {
+        sensitivity.profile_rescue_level = 0;
+    }
+    let ledger = analyze_unaligned_cohort_with_options(&raw_seqs, mode_opt, gcode_opt, sensitivity);
     drop(raw_seqs);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
