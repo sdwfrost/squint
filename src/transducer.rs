@@ -1652,7 +1652,7 @@ fn build_linear_e_pre(
         } else {
             canon_scalar(&mut pre_u_m, &mut pre_u_e);
             let base_e = pre_u_e;
-            for j in jb_lo..=jb_hi {
+        for j in jb_lo..=jb_hi {
                 e_pre_m[j] = pre_u_m * p.one_minus_eta_y;
                 if j < ly {
                     pre_u_m *= p.eta_y;
@@ -1727,6 +1727,8 @@ fn forward_row_step<const HAS_EMIT: bool, const COLLECT_ALL_LY: bool>(
     eof_e: &mut [i32],
     post_y_m: &mut [f64],
     post_y_e: &mut [i32],
+    post_y_bwd_m: &[f64],
+    post_y_bwd_e: &[i32],
 ) {
     let sx = if i == 1 { p.sx_0 } else { p.sx_rest };
     let bx_to_by_w = if i == lx { 1.0 } else { p.bx_to_by };
@@ -1897,47 +1899,114 @@ fn forward_row_step<const HAS_EMIT: bool, const COLLECT_ALL_LY: bool>(
         cur_blk_exp[b - c_b_lo] = c_exp;
 
         if c_exp != ZERO_EXP {
-            if i == lx {
-                for j in jb_lo..=jb_hi {
-                    let off = (j - c_base_j) * NB;
-                    let c_end =
-                        cur_slice[off + BM] + cur_slice[off + BD] + cur_slice[off + BBY] * p.by_exit;
-                    if c_end > 0.0 {
-                        if COLLECT_ALL_LY {
+            if COLLECT_ALL_LY {
+                if i == lx {
+        for j in jb_lo..=jb_hi {
+                        let off = (j - c_base_j) * NB;
+                        let c_end = cur_slice[off + BM]
+                            + cur_slice[off + BD]
+                            + cur_slice[off + BBY] * p.by_exit;
+                        if c_end > 0.0 {
                             add_scaled(&mut eof_m[j], &mut eof_e[j], c_end * p.coterm_eof, c_exp);
-                        } else if j == ly {
-                            add_scaled(&mut eof_m[0], &mut eof_e[0], c_end * p.coterm_eof, c_exp);
+                            if j < ly {
+                                add_scaled(
+                                    &mut post_y_m[j + 1],
+                                    &mut post_y_e[j + 1],
+                                    c_end * p.coterm_post,
+                                    c_exp,
+                                );
+                            }
                         }
-                        if j < ly {
-                            add_scaled(
-                                &mut post_y_m[j + 1],
-                                &mut post_y_e[j + 1],
-                                c_end * p.coterm_post,
-                                c_exp,
-                            );
+                    }
+                } else {
+        for j in jb_lo..=jb_hi {
+                        let off = (j - c_base_j) * NB;
+                        let cur_m = cur_slice[off + BM];
+                        if cur_m > 0.0 {
+                            let ex = cur_m * p.m_to_end;
+                            add_scaled(&mut eof_m[j], &mut eof_e[j], ex * p.early_eof, c_exp);
+                            if j < ly {
+                                add_scaled(
+                                    &mut post_y_m[j + 1],
+                                    &mut post_y_e[j + 1],
+                                    ex * p.early_post,
+                                    c_exp,
+                                );
+                            }
                         }
                     }
                 }
+            } else if i == lx {
+                let mut blk_post_same = 0.0f64;
+                let e_bwd_same = post_y_bwd_e[b];
+        for j in jb_lo..=jb_hi {
+                    let off = (j - c_base_j) * NB;
+                    let c_end = cur_slice[off + BM]
+                        + cur_slice[off + BD]
+                        + cur_slice[off + BBY] * p.by_exit;
+                    if c_end > 0.0 {
+                        if j == ly {
+                            add_scaled(&mut eof_m[0], &mut eof_e[0], c_end * p.coterm_eof, c_exp);
+                        } else if (j & BLK_MASK) < BLK_MASK {
+                            blk_post_same += c_end * post_y_bwd_m[j + 1];
+                        } else {
+                            let e_right = post_y_bwd_e[b + 1];
+                            if e_right != ZERO_EXP {
+                                add_scaled(
+                                    &mut eof_m[0],
+                                    &mut eof_e[0],
+                                    c_end * p.coterm_post * post_y_bwd_m[j + 1],
+                                    c_exp + e_right,
+                                );
+                            }
+                        }
+                    }
+                }
+                if blk_post_same > 0.0 && e_bwd_same != ZERO_EXP {
+                    add_scaled(
+                        &mut eof_m[0],
+                        &mut eof_e[0],
+                        blk_post_same * p.coterm_post,
+                        c_exp + e_bwd_same,
+                    );
+                }
             } else {
-                for j in jb_lo..=jb_hi {
+                let mut blk_post_same = 0.0f64;
+                let e_bwd_same = post_y_bwd_e[b];
+                let post_factor = p.m_to_end * p.early_post;
+        for j in jb_lo..=jb_hi {
                     let off = (j - c_base_j) * NB;
                     let cur_m = cur_slice[off + BM];
                     if cur_m > 0.0 {
-                        let ex = cur_m * p.m_to_end;
-                        if COLLECT_ALL_LY {
-                            add_scaled(&mut eof_m[j], &mut eof_e[j], ex * p.early_eof, c_exp);
-                        } else if j == ly {
-                            add_scaled(&mut eof_m[0], &mut eof_e[0], ex * p.early_eof, c_exp);
-                        }
-                        if j < ly {
+                        if j == ly {
                             add_scaled(
-                                &mut post_y_m[j + 1],
-                                &mut post_y_e[j + 1],
-                                ex * p.early_post,
+                                &mut eof_m[0],
+                                &mut eof_e[0],
+                                cur_m * p.m_to_end * p.early_eof,
                                 c_exp,
                             );
+                        } else if (j & BLK_MASK) < BLK_MASK {
+                            blk_post_same += cur_m * post_y_bwd_m[j + 1];
+                        } else {
+                            let e_right = post_y_bwd_e[b + 1];
+                            if e_right != ZERO_EXP {
+                                add_scaled(
+                                    &mut eof_m[0],
+                                    &mut eof_e[0],
+                                    cur_m * post_factor * post_y_bwd_m[j + 1],
+                                    c_exp + e_right,
+                                );
+                            }
                         }
                     }
+                }
+                if blk_post_same > 0.0 && e_bwd_same != ZERO_EXP {
+                    add_scaled(
+                        &mut eof_m[0],
+                        &mut eof_e[0],
+                        blk_post_same * post_factor,
+                        c_exp + e_bwd_same,
+                    );
                 }
             }
         }
@@ -2001,6 +2070,8 @@ pub fn compute_ln_path_partition_vec_2d_exact(
             &mut eof_e,
             &mut post_y_m,
             &mut post_y_e,
+            &[],
+            &[],
         );
         std::mem::swap(&mut prev_row, &mut cur_row);
         std::mem::swap(&mut prev_blk_exp, &mut cur_blk_exp);
@@ -2235,7 +2306,7 @@ pub fn compute_ln_path_partition_vec(
                 0.0
             };
 
-            for j in jb_lo..=jb_hi {
+        for j in jb_lo..=jb_hi {
                 let s_p_diag = if j == jb_lo && need_left_block {
                     s_p_left
                 } else {
@@ -2309,7 +2380,7 @@ pub fn compute_ln_path_partition_vec(
                 if row_peak_exp == ZERO_EXP || c_exp > row_peak_exp {
                     row_peak_exp = c_exp;
                 }
-                for j in jb_lo..=jb_hi {
+        for j in jb_lo..=jb_hi {
                     let off = j * NB;
                     let cur_m = cur_row[off + BM];
                     let cur_d = cur_row[off + BD];
@@ -2431,9 +2502,6 @@ pub fn compute_ln_path_partition(
     let ans = computed[ly];
     {
         let mut guard = cache.write().unwrap();
-        if guard.len() >= 16 {
-            guard.clear();
-        }
         let replace = guard.get(&key).is_none_or(|v| v.len() <= ly);
         if replace {
             // Bound per-shard memory (~4 MiB = 524,288 f64s per shard, ~256 MiB across all 64 shards)
@@ -2480,12 +2548,16 @@ pub fn prewarm_path_partitions_for_cohort(
 
     if let Some(&max_ly) = seq_lens.iter().max() {
         COHORT_MAX_LY_HINT.store(max_ly, Ordering::Relaxed);
-        if max_ly > 2_000 && !regimes.is_empty() {
+        if ((max_ly > 2_000) || (max_ly >= 100 && seq_lens.len() >= 8)) && !regimes.is_empty() {
             let mut uniq_lx: Vec<usize> = seq_lens.iter().copied().filter(|&l| l >= 1).collect();
             uniq_lx.sort_unstable();
             uniq_lx.dedup();
 
-            let mut uniq_regs: Vec<TransducerRegime> = regimes.to_vec();
+            let mut uniq_regs: Vec<TransducerRegime> = if max_ly <= 2_000 && regimes.len() == 8 {
+                vec![regimes[1], regimes[3], regimes[5], regimes[7]]
+            } else {
+                regimes.to_vec()
+            };
             uniq_regs.sort_by_key(|r| r.t_primary.to_bits());
             uniq_regs.dedup_by_key(|r| r.t_primary.to_bits());
 
@@ -2631,8 +2703,11 @@ pub struct PreparedSeq {
     pub aa_proj: Vec<u8>,
     /// Sorted by `(key, pos)`: `(seed_key, start_pos, span, weight)`.
     pub seeds: Vec<(u32, u32, u8, f32)>,
+    pub(crate) site_m0_f32: Vec<f32>,
     pub(crate) local_coarse_locks: Vec<OnceLock<Vec<f64>>>,
     pub(crate) inv_z_q0_locks: Vec<OnceLock<Vec<f64>>>,
+    pub(crate) local_coarse_f32_locks: Vec<OnceLock<Vec<f32>>>,
+    pub(crate) inv_z_q0_f32_locks: Vec<OnceLock<Vec<f32>>>,
 }
 
 #[inline]
@@ -2859,11 +2934,16 @@ impl PreparedSeq {
         } else {
             candidate_regimes(seq.mode).len()
         };
+        let site_m0_f32: Vec<f32> = prof.site_m0_dist.iter().map(|&v| v as f32).collect();
         let mut local_coarse_locks = Vec::with_capacity(n_reg);
         let mut inv_z_q0_locks = Vec::with_capacity(n_reg);
+        let mut local_coarse_f32_locks = Vec::with_capacity(n_reg);
+        let mut inv_z_q0_f32_locks = Vec::with_capacity(n_reg);
         for _ in 0..n_reg {
             local_coarse_locks.push(OnceLock::new());
             inv_z_q0_locks.push(OnceLock::new());
+            local_coarse_f32_locks.push(OnceLock::new());
+            inv_z_q0_f32_locks.push(OnceLock::new());
         }
         Self {
             seq,
@@ -2873,8 +2953,11 @@ impl PreparedSeq {
             qy,
             aa_proj,
             seeds,
+            site_m0_f32,
             local_coarse_locks,
             inv_z_q0_locks,
+            local_coarse_f32_locks,
+            inv_z_q0_f32_locks,
         }
     }
 
@@ -2883,6 +2966,22 @@ impl PreparedSeq {
         self.local_coarse_locks[reg_idx]
             .get_or_init(|| {
                 precompute_local_coarse_tilts(&self.seq, &tables.copulas_coarse[reg_idx], 8)
+            })
+            .as_slice()
+    }
+
+    #[inline]
+    pub fn get_local_coarse_f32(&self, reg_idx: usize, tables: &GlobalRegimeTables) -> &[f32] {
+        self.local_coarse_f32_locks[reg_idx]
+            .get_or_init(|| {
+                if let Some(f64_v) = self.local_coarse_locks[reg_idx].get() {
+                    f64_v.iter().map(|&v| v as f32).collect()
+                } else {
+                    precompute_local_coarse_tilts(&self.seq, &tables.copulas_coarse[reg_idx], 8)
+                        .into_iter()
+                        .map(|v| v as f32)
+                        .collect()
+                }
             })
             .as_slice()
     }
@@ -2909,16 +3008,45 @@ impl PreparedSeq {
             .as_slice()
     }
 
+    #[inline]
+    pub fn get_inv_z_q0_f32(&self, reg_idx: usize, tables: &GlobalRegimeTables) -> &[f32] {
+        self.inv_z_q0_f32_locks[reg_idx]
+            .get_or_init(|| {
+                if let Some(f64_v) = self.inv_z_q0_locks[reg_idx].get() {
+                    f64_v.iter().map(|&v| v as f32).collect()
+                } else {
+                    let ly = self.seq.len();
+                    let k_alpha = self.seq.alphabet_size();
+                    let cop = &tables.copulas[reg_idx];
+                    let m0 = &self.prof.site_m0_dist;
+                    let mut out = vec![0.0f32; ly * k_alpha];
+                    for j in 0..ly {
+                        let m0_row = &m0[j * k_alpha..(j + 1) * k_alpha];
+                        let out_row = &mut out[j * k_alpha..(j + 1) * k_alpha];
+                        for xi in 0..k_alpha {
+                            let r_row = &cop[xi * k_alpha..(xi + 1) * k_alpha];
+                            out_row[xi] = (1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300)) as f32;
+                        }
+                    }
+                    out
+                }
+            })
+            .as_slice()
+    }
+
     pub fn clear_dp_caches(&mut self) {
         self.prof.site_m0_dist = Vec::new();
         self.prof.site_ln_m0 = Vec::new();
         self.prof.ref_repeat_weight = Vec::new();
         self.prof.site_repeat_weight = Vec::new();
+        self.site_m0_f32 = Vec::new();
         self.qx = Vec::new();
         self.qy = Vec::new();
         self.seeds = Vec::new();
         self.local_coarse_locks = Vec::new();
         self.inv_z_q0_locks = Vec::new();
+        self.local_coarse_f32_locks = Vec::new();
+        self.inv_z_q0_f32_locks = Vec::new();
     }
 
     pub fn reset_regime_locks(&mut self) {
@@ -2926,6 +3054,12 @@ impl PreparedSeq {
             let _ = lock.take();
         }
         for lock in &mut self.inv_z_q0_locks {
+            let _ = lock.take();
+        }
+        for lock in &mut self.local_coarse_f32_locks {
+            let _ = lock.take();
+        }
+        for lock in &mut self.inv_z_q0_f32_locks {
             let _ = lock.take();
         }
     }
@@ -3515,8 +3649,9 @@ pub fn compute_ln_path_partition_corridor(
     let mut cur_row = vec![0.0f64; row_len];
     let mut prev_blk_exp = vec![ZERO_EXP; n_blks];
     let mut cur_blk_exp = vec![ZERO_EXP; n_blks];
-    let mut post_y_m = vec![0.0f64; ly + 1];
-    let mut post_y_e = vec![ZERO_EXP; ly + 1];
+    let mut post_y_bwd_m = Vec::with_capacity(ly + 1);
+    let mut post_y_bwd_e = Vec::with_capacity(n_blks);
+    build_linear_post_y_bwd(&p, ly, &mut post_y_bwd_m, &mut post_y_bwd_e);
     let mut eof_m = [0.0f64];
     let mut eof_e = [ZERO_EXP];
 
@@ -3553,26 +3688,16 @@ pub fn compute_ln_path_partition_corridor(
             0,
             &mut eof_m,
             &mut eof_e,
-            &mut post_y_m,
-            &mut post_y_e,
+            &mut [],
+            &mut [],
+            &post_y_bwd_m,
+            &post_y_bwd_e,
         );
         std::mem::swap(&mut prev_row, &mut cur_row);
         std::mem::swap(&mut prev_blk_exp, &mut cur_blk_exp);
     }
 
-    let mut tail_m = 0.0f64;
-    let mut tail_e = ZERO_EXP;
-    for j in 1..=ly {
-        add_scaled(&mut tail_m, &mut tail_e, post_y_m[j], post_y_e[j]);
-        if tail_m > 0.0 && tail_e != ZERO_EXP {
-            if j == ly {
-                add_scaled(&mut eof_m[0], &mut eof_e[0], tail_m * p.one_minus_eta_y, tail_e);
-            } else {
-                tail_m *= p.eta_y;
-                canon_scalar(&mut tail_m, &mut tail_e);
-            }
-        }
-    }
+    canon_scalar(&mut eof_m[0], &mut eof_e[0]);
     scaled_to_ln(eof_m[0], eof_e[0])
 }
 
@@ -3589,7 +3714,6 @@ struct FbWorkspace {
     ln_coarse_x: Vec<f64>,
     r_eff_buf: Vec<f64>,
     emit_hom: Vec<f64>,
-    emit_hom_alt: Vec<f64>,
     emit_coarse: Vec<f64>,
     e_pre_m: Vec<f64>,
     e_pre_blk_exp: Vec<i32>,
@@ -3597,34 +3721,28 @@ struct FbWorkspace {
     row1: Vec<f64>,
     blk0: Vec<i32>,
     blk1: Vec<i32>,
-    post_y_m: Vec<f64>,
-    post_y_e: Vec<i32>,
     post_y_bwd_m: Vec<f64>,
     post_y_bwd_e: Vec<i32>,
     row_blk_off: Vec<usize>,
     fwd: Vec<f64>,
     fwd_blk_exp: Vec<i32>,
-    bwd: Vec<f64>,
-    bwd_blk_exp: Vec<i32>,
 }
 
 impl FbWorkspace {
-    /// Release oversized corridor buffers above a 16 MiB high-water cap so a single wide
-    /// long-genome pair does not pin tens/hundreds of MiB per Rayon worker thread indefinitely.
+    /// Release oversized corridor buffers above a 128 MiB high-water cap so a single wide
+    /// long-genome pair does not pin hundreds of MiB per Rayon worker thread indefinitely,
+    /// while avoiding allocator thrashing on typical 300-800 aa protein cohorts.
     #[inline]
     fn release_oversized_buffers(&mut self) {
-        const MAX_F64_CAP: usize = 2 * 1024 * 1024; // 16 MiB across fwd+bwd+emit
+        const MAX_F64_CAP: usize = 16 * 1024 * 1024; // 128 MiB across fwd+emit
         let tot_f64 = self
             .fwd
             .capacity()
-            .saturating_add(self.bwd.capacity())
             .saturating_add(self.emit_hom.capacity())
             .saturating_add(self.emit_coarse.capacity());
         if tot_f64 > MAX_F64_CAP {
             self.fwd = Vec::new();
             self.fwd_blk_exp = Vec::new();
-            self.bwd = Vec::new();
-            self.bwd_blk_exp = Vec::new();
             self.emit_hom = Vec::new();
             self.emit_coarse = Vec::new();
         }
@@ -3708,6 +3826,92 @@ fn compute_corridor_row_emissions(
     }
 
     if !px.seq.has_ambig && !py.seq.has_ambig {
+        if k_alpha == 20 && !need_ln_c && qxi == 0 {
+            if let Some(iz_q0) = inv_z_q0_opt {
+                let mut ct = [0.0f64; 20];
+                let mut rr = [0.0f64; 20];
+                ct.copy_from_slice(c_tilt_row);
+                rr.copy_from_slice(&r_pow_by_slot[0][xi * 20..(xi + 1) * 20]);
+                for k in 0..20 {
+                    rr[k] = rr[k].max(1e-300);
+                    ct[k] = ct[k].max(1e-300);
+                }
+                let tokens_y = &py.seq.tokens;
+                let qy = &py.qy;
+                let m0_all = &py.prof.site_m0_dist;
+                let mut j = elo;
+                while j + 4 <= ehi {
+                    if (qy[j] | qy[j + 1] | qy[j + 2] | qy[j + 3]) == 0 {
+                        let m0 = &m0_all[j * 20..(j + 1) * 20];
+                        let m1 = &m0_all[(j + 1) * 20..(j + 2) * 20];
+                        let m2 = &m0_all[(j + 2) * 20..(j + 3) * 20];
+                        let m3 = &m0_all[(j + 3) * 20..(j + 4) * 20];
+                        let mut z0 = 0.0;
+                        let mut z1 = 0.0;
+                        let mut z2 = 0.0;
+                        let mut z3 = 0.0;
+                        for k in 0..20 {
+                            let c = c_tilt_row[k];
+                            z0 += m0[k] * c;
+                            z1 += m1[k] * c;
+                            z2 += m2[k] * c;
+                            z3 += m3[k] * c;
+                        }
+                        let o0 = j - elo;
+                        let y0 = tokens_y[j] as usize;
+                        let y1 = tokens_y[j + 1] as usize;
+                        let y2 = tokens_y[j + 2] as usize;
+                        let y3 = tokens_y[j + 3] as usize;
+                        out_hom[o0] = rr[y0] * iz_q0[j * 20 + xi];
+                        out_hom[o0 + 1] = rr[y1] * iz_q0[(j + 1) * 20 + xi];
+                        out_hom[o0 + 2] = rr[y2] * iz_q0[(j + 2) * 20 + xi];
+                        out_hom[o0 + 3] = rr[y3] * iz_q0[(j + 3) * 20 + xi];
+                        out_coarse[o0] = ct[y0] / z0.max(1e-300);
+                        out_coarse[o0 + 1] = ct[y1] / z1.max(1e-300);
+                        out_coarse[o0 + 2] = ct[y2] / z2.max(1e-300);
+                        out_coarse[o0 + 3] = ct[y3] / z3.max(1e-300);
+                        j += 4;
+                        continue;
+                    }
+                    let j_end = j + 4;
+                    while j < j_end {
+                        let yj = tokens_y[j] as usize;
+                        let q = qy[j] as usize;
+                        let m0_row = &m0_all[j * 20..(j + 1) * 20];
+                        let out_idx = j - elo;
+                        if q == 0 {
+                            out_hom[out_idx] = rr[yj] * iz_q0[j * 20 + xi];
+                        } else {
+                            let q_slot = q_to_slot[q] as usize;
+                            let r_row = &r_pow_by_slot[q_slot][xi * 20..(xi + 1) * 20];
+                            let inv_z = 1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300);
+                            out_hom[out_idx] = r_row[yj].max(1e-300) * inv_z;
+                        }
+                        let z_coarse = dot_k_unrolled(m0_row, c_tilt_row);
+                        out_coarse[out_idx] = ct[yj] / z_coarse.max(1e-300);
+                        j += 1;
+                    }
+                }
+                while j < ehi {
+                    let yj = tokens_y[j] as usize;
+                    let q = qy[j] as usize;
+                    let m0_row = &m0_all[j * 20..(j + 1) * 20];
+                    let out_idx = j - elo;
+                    if q == 0 {
+                        out_hom[out_idx] = rr[yj] * iz_q0[j * 20 + xi];
+                    } else {
+                        let q_slot = q_to_slot[q] as usize;
+                        let r_row = &r_pow_by_slot[q_slot][xi * 20..(xi + 1) * 20];
+                        let inv_z = 1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300);
+                        out_hom[out_idx] = r_row[yj].max(1e-300) * inv_z;
+                    }
+                    let z_coarse = dot_k_unrolled(m0_row, c_tilt_row);
+                    out_coarse[out_idx] = ct[yj] / z_coarse.max(1e-300);
+                    j += 1;
+                }
+                return;
+            }
+        }
         for j in elo..ehi {
             let yj = py.seq.tokens[j] as usize;
             let qyj = py.qy[j];
@@ -3885,11 +4089,8 @@ fn run_forward_backward_regime_corridor_cached(
 
         let n_blks = (ly >> BLK_SHIFT) + 1;
         build_linear_e_pre(&p, ly, &mut ws.e_pre_m, &mut ws.e_pre_blk_exp);
+        build_linear_post_y_bwd(&p, ly, &mut ws.post_y_bwd_m, &mut ws.post_y_bwd_e);
 
-        ws.post_y_m.clear();
-        ws.post_y_m.resize(ly + 1, 0.0);
-        ws.post_y_e.clear();
-        ws.post_y_e.resize(ly + 1, ZERO_EXP);
         let mut eof_m = [0.0f64];
         let mut eof_e = [ZERO_EXP];
 
@@ -3966,31 +4167,16 @@ fn run_forward_backward_regime_corridor_cached(
                     elo,
                     &mut eof_m,
                     &mut eof_e,
-                    &mut ws.post_y_m,
-                    &mut ws.post_y_e,
+                    &mut [],
+                    &mut [],
+                    &ws.post_y_bwd_m,
+                    &ws.post_y_bwd_e,
                 );
                 std::mem::swap(prev_row, cur_row);
                 std::mem::swap(prev_blk_exp, cur_blk_exp);
             }
 
-            let mut tail_m = 0.0f64;
-            let mut tail_e = ZERO_EXP;
-            for j in 1..=ly {
-                add_scaled(&mut tail_m, &mut tail_e, ws.post_y_m[j], ws.post_y_e[j]);
-                if tail_m > 0.0 && tail_e != ZERO_EXP {
-                    if j == ly {
-                        add_scaled(
-                            &mut eof_m[0],
-                            &mut eof_e[0],
-                            tail_m * p.one_minus_eta_y,
-                            tail_e,
-                        );
-                    } else {
-                        tail_m *= p.eta_y;
-                        canon_scalar(&mut tail_m, &mut tail_e);
-                    }
-                }
-            }
+            canon_scalar(&mut eof_m[0], &mut eof_e[0]);
             let ln_odds = scaled_to_ln(eof_m[0], eof_e[0]);
             let ln_prob = if ln_odds > NEG_INF {
                 ln_odds + sum_ln_m0_y
@@ -4006,11 +4192,10 @@ fn run_forward_backward_regime_corridor_cached(
         }
 
         let n_emit = corridor.emit_offset[lx];
-        ws.emit_hom.resize(ly, 0.0);
-        ws.emit_hom_alt.resize(ly, 0.0);
-        ws.emit_coarse.resize(ly, 0.0);
+        ws.emit_hom.resize(n_emit, 0.0);
+        ws.emit_coarse.resize(n_emit, 0.0);
 
-        // Full Linear Forward-Backward on corridor sparse storage with per-row on-the-fly emissions
+        // Full Linear Forward-Backward on corridor sparse storage with cached emissions reused in backward
         ws.row_blk_off.clear();
         ws.row_blk_off.reserve(lx + 2);
         let mut blk_acc = 0usize;
@@ -4031,6 +4216,7 @@ fn run_forward_backward_regime_corridor_cached(
             let e_prev_lo = corridor.emit_lo[i - 1];
             let e_prev_hi = corridor.emit_hi[i - 1];
             let e_prev_span = e_prev_hi.saturating_sub(e_prev_lo);
+            let ebase = corridor.emit_offset[i - 1];
             if e_prev_span > 0 {
                 compute_corridor_row_emissions(
                     i - 1,
@@ -4046,8 +4232,8 @@ fn run_forward_backward_regime_corridor_cached(
                     inv_z_q0_opt,
                     &mut ws.ln_coarse_x,
                     &mut ws.r_eff_buf,
-                    &mut ws.emit_hom[..e_prev_span],
-                    &mut ws.emit_coarse[..e_prev_span],
+                    &mut ws.emit_hom[ebase..ebase + e_prev_span],
+                    &mut ws.emit_coarse[ebase..ebase + e_prev_span],
                 );
             }
 
@@ -4094,33 +4280,17 @@ fn run_forward_backward_regime_corridor_cached(
                 &ws.e_pre_blk_exp,
                 &ws.emit_hom,
                 &ws.emit_coarse,
-                0,
+                ebase,
                 e_prev_lo,
                 &mut eof_m,
                 &mut eof_e,
-                &mut ws.post_y_m,
-                &mut ws.post_y_e,
+                &mut [],
+                &mut [],
+                &ws.post_y_bwd_m,
+                &ws.post_y_bwd_e,
             );
         }
 
-        let mut tail_m = 0.0f64;
-        let mut tail_e = ZERO_EXP;
-        for j in 1..=ly {
-            add_scaled(&mut tail_m, &mut tail_e, ws.post_y_m[j], ws.post_y_e[j]);
-            if tail_m > 0.0 && tail_e != ZERO_EXP {
-                if j == ly {
-                    add_scaled(
-                        &mut eof_m[0],
-                        &mut eof_e[0],
-                        tail_m * p.one_minus_eta_y,
-                        tail_e,
-                    );
-                } else {
-                    tail_m *= p.eta_y;
-                    canon_scalar(&mut tail_m, &mut tail_e);
-                }
-            }
-        }
         canon_scalar(&mut eof_m[0], &mut eof_e[0]);
         if eof_m[0] <= 0.0 || eof_e[0] == ZERO_EXP {
             ws.release_oversized_buffers();
@@ -4133,36 +4303,37 @@ fn run_forward_backward_regime_corridor_cached(
         }
         let ln_eof_total = scaled_to_ln(eof_m[0], eof_e[0]) + sum_ln_m0_y;
 
-        build_linear_post_y_bwd(&p, ly, &mut ws.post_y_bwd_m, &mut ws.post_y_bwd_e);
+        let mut max_row_span = 1usize;
+        let mut max_row_blks = 1usize;
+        for r in 1..=lx {
+            let rs = corridor.row_offset[r + 1] - corridor.row_offset[r];
+            if rs > max_row_span {
+                max_row_span = rs;
+            }
+            let rb = ws.row_blk_off[r + 1] - ws.row_blk_off[r];
+            if rb > max_row_blks {
+                max_row_blks = rb;
+            }
+        }
+        ws.row0.resize(max_row_span * NB, 0.0);
+        ws.row1.resize(max_row_span * NB, 0.0);
+        ws.blk0.clear();
+        ws.blk0.resize(max_row_blks, ZERO_EXP);
+        ws.blk1.clear();
+        ws.blk1.resize(max_row_blks, ZERO_EXP);
 
-        ws.bwd.resize(total_cells * NB, 0.0);
-        ws.bwd_blk_exp.clear();
-        ws.bwd_blk_exp.resize(blk_acc, ZERO_EXP);
+        let inv_eof_m = 1.0 / eof_m[0];
+        let eof_exp = eof_e[0];
+        let mut post_fine_banded = vec![0.0f64; n_emit];
+        let mut post_bx = vec![0.0f64; lx];
+        let mut post_by = vec![0.0f64; ly];
 
         for i in (1..=lx).rev() {
             let e_prev_lo = corridor.emit_lo[i - 1];
             let e_prev_hi = corridor.emit_hi[i - 1];
-            let e_prev_span = e_prev_hi.saturating_sub(e_prev_lo);
-            if e_prev_span > 0 {
-                compute_corridor_row_emissions(
-                    i - 1,
-                    e_prev_lo,
-                    e_prev_hi,
-                    px,
-                    py,
-                    k_alpha,
-                    full_mask,
-                    local_coarse_tilts_x,
-                    &q_to_slot,
-                    &r_pow_by_slot,
-                    inv_z_q0_opt,
-                    &mut ws.ln_coarse_x,
-                    &mut ws.r_eff_buf,
-                    &mut ws.emit_hom[..e_prev_span],
-                    &mut ws.emit_coarse[..e_prev_span],
-                );
-            }
+            let ebase = corridor.emit_offset[i - 1];
             let e_cur_lo = if i < lx { corridor.emit_lo[i] } else { 0 };
+            let e_cur_base = if i < lx { corridor.emit_offset[i] } else { 0 };
 
             let c_lo = corridor.j_lo[i];
             let c_hi = corridor.j_hi[i];
@@ -4170,31 +4341,29 @@ fn run_forward_backward_regime_corridor_cached(
             let b_end = c_hi >> BLK_SHIFT;
 
             let c_row_off = corridor.row_offset[i];
-            let c_row_end = corridor.row_offset[i + 1];
+            let cur_span = corridor.row_offset[i + 1] - c_row_off;
             let c_blk_off = ws.row_blk_off[i];
-            let c_blk_end = ws.row_blk_off[i + 1];
+            let cur_blk_span = ws.row_blk_off[i + 1] - c_blk_off;
 
-            let (n_lo, n_hi, nb_start, n_blk_end) = if i < lx {
+            let (n_lo, n_hi, next_span, next_blk_span) = if i < lx {
                 (
                     corridor.j_lo[i + 1],
                     corridor.j_hi[i + 1],
-                    ws.row_blk_off[i + 1],
-                    ws.row_blk_off[i + 2],
+                    corridor.row_offset[i + 2] - corridor.row_offset[i + 1],
+                    ws.row_blk_off[i + 2] - ws.row_blk_off[i + 1],
                 )
             } else {
-                (1, 0, c_blk_end, c_blk_end)
+                (1, 0, 0, 0)
             };
             let n_b_lo = n_lo >> BLK_SHIFT;
             let n_b_hi = n_hi >> BLK_SHIFT;
 
-            let (cur_slice, next_all) = ws.bwd[c_row_off * NB..].split_at_mut((c_row_end - c_row_off) * NB);
-            let (cur_blk_slice, next_blk_all) =
-                ws.bwd_blk_exp[c_blk_off..].split_at_mut(c_blk_end - c_blk_off);
-            let next_blk_slice = if i < lx {
-                &next_blk_all[..(n_blk_end - c_blk_end)]
-            } else {
-                &[]
-            };
+            let cur_slice = &mut ws.row0[..cur_span * NB];
+            let cur_blk_slice = &mut ws.blk0[..cur_blk_span];
+            let next_slice = &ws.row1[..next_span * NB];
+            let next_blk_slice = &ws.blk1[..next_blk_span];
+            let fwd_row_base = c_row_off * NB;
+            let mut bx_acc = 0.0f64;
 
             for b in (b_start..=b_end).rev() {
                 let jb_lo = (b << BLK_SHIFT).max(c_lo);
@@ -4288,7 +4457,7 @@ fn run_forward_backward_regime_corridor_cached(
                     (0.0, 0.0)
                 };
 
-                for j in (jb_lo..=jb_hi).rev() {
+            for j in (jb_lo..=jb_hi).rev() {
                     let in_next_same = i < lx && j >= n_lo && j <= n_hi;
                     let in_next_diag = i < lx && j < ly && (j + 1) >= n_lo && (j + 1) <= n_hi;
                     let in_cur_right = j < c_hi && j < ly;
@@ -4301,16 +4470,16 @@ fn run_forward_backward_regime_corridor_cached(
                         0.0
                     };
                     let ec_prev = if in_cur_right {
-                        ws.emit_coarse[j - e_prev_lo]
+                        ws.emit_coarse[ebase + (j - e_prev_lo)]
                     } else {
                         0.0
                     };
                     let (eh_cur, bm_next_diag) = if in_next_diag {
                         let s_nd = if use_right { s_n_right } else { s_n_same };
-                        let bm_off = ((corridor.row_offset[i + 1] - c_row_end) + (j + 1 - n_lo)) * NB;
+                        let bm_off = (j + 1 - n_lo) * NB;
                         (
-                            ws.emit_hom_alt[j - e_cur_lo],
-                            next_all[bm_off + BM] * s_nd,
+                            ws.emit_hom[e_cur_base + (j - e_cur_lo)],
+                            next_slice[bm_off + BM] * s_nd,
                         )
                     } else {
                         (0.0, 0.0)
@@ -4346,8 +4515,8 @@ fn run_forward_backward_regime_corridor_cached(
                     } else {
                         let mut v = 0.0;
                         if in_next_same {
-                            let n_off = ((corridor.row_offset[i + 1] - c_row_end) + (j - n_lo)) * NB;
-                            v += p.bx_ext * next_all[n_off + BBX] * s_n_same;
+                            let n_off = (j - n_lo) * NB;
+                            v += p.bx_ext * next_slice[n_off + BBX] * s_n_same;
                         }
                         if in_cur_right {
                             v += p.bx_to_by * ec_prev * right_bby;
@@ -4380,8 +4549,8 @@ fn run_forward_backward_regime_corridor_cached(
                     } else {
                         let mut v = 0.0;
                         if in_next_same {
-                            let n_off = ((corridor.row_offset[i + 1] - c_row_end) + (j - n_lo)) * NB;
-                            v += p.indel_ext * next_all[n_off + BD] * s_n_same;
+                            let n_off = (j - n_lo) * NB;
+                            v += p.indel_ext * next_slice[n_off + BD] * s_n_same;
                         }
                         if in_next_diag {
                             v += p.indel_exit * eh_bm_next;
@@ -4408,10 +4577,9 @@ fn run_forward_backward_regime_corridor_cached(
                                 v += p.m_to_end * p.early_post * py_term;
                             }
                             if in_next_same {
-                                let n_off =
-                                    ((corridor.row_offset[i + 1] - c_row_end) + (j - n_lo)) * NB;
-                                v += p.m_to_d * next_all[n_off + BD] * s_n_same;
-                                v += p.m_to_bx * next_all[n_off + BBX] * s_n_same;
+                                let n_off = (j - n_lo) * NB;
+                                v += p.m_to_d * next_slice[n_off + BD] * s_n_same;
+                                v += p.m_to_bx * next_slice[n_off + BBX] * s_n_same;
                             }
                             if in_cur_right {
                                 v += p.m_to_i * right_bi;
@@ -4438,87 +4606,37 @@ fn run_forward_backward_regime_corridor_cached(
 
                 let blk_lo = (jb_lo - c_lo) * NB;
                 let blk_hi = (jb_hi - c_lo + 1) * NB;
-                cur_blk_slice[b - b_start] =
-                    normalize_block_slice(&mut cur_slice[blk_lo..blk_hi], e_ref);
-            }
-            let _ = nb_start;
-            std::mem::swap(&mut ws.emit_hom, &mut ws.emit_hom_alt);
-        }
+                let be = normalize_block_slice(&mut cur_slice[blk_lo..blk_hi], e_ref);
+                cur_blk_slice[b - b_start] = be;
 
-        let inv_eof_m = 1.0 / eof_m[0];
-        let eof_exp = eof_e[0];
-        let mut post_fine_banded = vec![0.0f64; n_emit];
-        let mut post_bx = vec![0.0f64; lx];
-        let mut post_by = vec![0.0f64; ly];
-
-        for i in 0..lx {
-            let r = i + 1;
-            let n_lo = corridor.j_lo[r];
-            let nb_lo = n_lo >> BLK_SHIFT;
-            let n_row_off = corridor.row_offset[r];
-            let n_blk_off = ws.row_blk_off[r];
-            let elo = corridor.emit_lo[i];
-            let ehi = corridor.emit_hi[i];
-            let ebase = corridor.emit_offset[i];
-
-            for j in elo..ehi {
-                let b1 = (j + 1) >> BLK_SHIFT;
-                let fe = ws.fwd_blk_exp[n_blk_off + (b1 - nb_lo)];
-                let be = ws.bwd_blk_exp[n_blk_off + (b1 - nb_lo)];
+                // Fused posterior extraction while `cur_slice[blk_lo..blk_hi]` is L1-hot
+                let fe = ws.fwd_blk_exp[c_blk_off + (b - b_start)];
                 if fe != ZERO_EXP && be != ZERO_EXP {
                     let s = ldexp_f64(inv_eof_m, fe + be - eof_exp);
-                    let c_idx = (n_row_off + (j + 1 - n_lo)) * NB + BM;
-                    post_fine_banded[ebase + (j - elo)] =
-                        (ws.fwd[c_idx] * ws.bwd[c_idx] * s).clamp(0.0, 1.0);
-                }
-            }
-        }
-
-        for i in 0..lx {
-            let r = i + 1;
-            let r_lo = corridor.j_lo[r];
-            let r_hi = corridor.j_hi[r];
-            let rb_start = r_lo >> BLK_SHIFT;
-            let rb_end = r_hi >> BLK_SHIFT;
-            let r_row_off = corridor.row_offset[r];
-            let r_blk_off = ws.row_blk_off[r];
-            let mut acc = 0.0;
-            for b in rb_start..=rb_end {
-                let fe = ws.fwd_blk_exp[r_blk_off + (b - rb_start)];
-                let be = ws.bwd_blk_exp[r_blk_off + (b - rb_start)];
-                if fe != ZERO_EXP && be != ZERO_EXP {
-                    let s = ldexp_f64(inv_eof_m, fe + be - eof_exp);
-                    let jb_lo = (b << BLK_SHIFT).max(r_lo);
-                    let jb_hi = ((b << BLK_SHIFT) | BLK_MASK).min(r_hi);
-                    let mut blk_sum = 0.0;
-                    for j in jb_lo..=jb_hi {
-                        let c_idx = (r_row_off + (j - r_lo)) * NB + BBX;
-                        blk_sum += ws.fwd[c_idx] * ws.bwd[c_idx];
+                    let mut bx_blk_sum = 0.0;
+        for j in jb_lo..=jb_hi {
+                        let rel = (j - c_lo) * NB;
+                        bx_blk_sum += ws.fwd[fwd_row_base + rel + BBX] * cur_slice[rel + BBX];
                     }
-                    acc += blk_sum * s;
+                    bx_acc += bx_blk_sum * s;
+
+                    let em_j_lo = jb_lo.max(e_prev_lo + 1);
+                    let em_j_hi = jb_hi.min(e_prev_hi);
+                    for j in em_j_lo..=em_j_hi {
+                        let j_emit = j - 1;
+                        let rel = (j - c_lo) * NB;
+                        let f_off = fwd_row_base + rel;
+                        post_fine_banded[ebase + (j_emit - e_prev_lo)] =
+                            (ws.fwd[f_off + BM] * cur_slice[rel + BM] * s).clamp(0.0, 1.0);
+                        post_by[j_emit] += ws.fwd[f_off + BBY] * cur_slice[rel + BBY] * s;
+                    }
                 }
             }
-            post_bx[i] = acc.clamp(0.0, 1.0);
+            post_bx[i - 1] = bx_acc.clamp(0.0, 1.0);
+            std::mem::swap(&mut ws.row0, &mut ws.row1);
+            std::mem::swap(&mut ws.blk0, &mut ws.blk1);
         }
 
-        for i in 1..=lx {
-            let r_lo = corridor.j_lo[i];
-            let rb_start = r_lo >> BLK_SHIFT;
-            let r_row_off = corridor.row_offset[i];
-            let r_blk_off = ws.row_blk_off[i];
-            let elo = corridor.emit_lo[i - 1];
-            let ehi = corridor.emit_hi[i - 1];
-            for j in elo..ehi {
-                let b1 = (j + 1) >> BLK_SHIFT;
-                let fe = ws.fwd_blk_exp[r_blk_off + (b1 - rb_start)];
-                let be = ws.bwd_blk_exp[r_blk_off + (b1 - rb_start)];
-                if fe != ZERO_EXP && be != ZERO_EXP {
-                    let s = ldexp_f64(inv_eof_m, fe + be - eof_exp);
-                    let c_idx = (r_row_off + (j + 1 - r_lo)) * NB + BBY;
-                    post_by[j] += ws.fwd[c_idx] * ws.bwd[c_idx] * s;
-                }
-            }
-        }
         for v in &mut post_by {
             *v = v.clamp(0.0, 1.0);
         }
@@ -4531,6 +4649,1617 @@ fn run_forward_backward_regime_corridor_cached(
             post_by,
         }
     })
+}
+
+// ============================================================================
+// Multi-Lane Block-Scaled f32 SIMD Forward & Forward-Backward Kernels
+// ============================================================================
+
+#[inline(always)]
+fn ldexp_f32_unit(exp2: i32) -> f32 {
+    if exp2 < -126 {
+        0.0
+    } else if exp2 > 127 {
+        f32::from_bits(254u32 << 23)
+    } else {
+        f32::from_bits(((127 + exp2) as u32) << 23)
+    }
+}
+
+#[inline]
+fn normalize_block_slice_f32_lanes_with_max<const L: usize>(
+    slice: &mut [[f32; L]],
+    base_exp: [i32; L],
+    max_v: [f32; L],
+) -> [i32; L] {
+    let mut out_exp = [ZERO_EXP; L];
+    let mut need_scale = false;
+    let mut scales = [1.0f32; L];
+    let mut any_subnormal = false;
+    let mut sub_mask = [false; L];
+
+    for l in 0..L {
+        if base_exp[l] == ZERO_EXP || max_v[l] <= 0.0 {
+            out_exp[l] = ZERO_EXP;
+            scales[l] = 0.0;
+            need_scale = true;
+            continue;
+        }
+        let raw_exp = ((max_v[l].to_bits() >> 23) & 0xff) as i32;
+        if raw_exp == 0 {
+            any_subnormal = true;
+            sub_mask[l] = true;
+        } else {
+            let e_max = raw_exp - 127;
+            if !(-32..=32).contains(&e_max) {
+                scales[l] = f32::from_bits(((127 - e_max) as u32) << 23);
+                out_exp[l] = base_exp[l] + e_max;
+                need_scale = true;
+            } else {
+                out_exp[l] = base_exp[l];
+            }
+        }
+    }
+
+    if any_subnormal {
+        let up = f32::from_bits((127u32 + 26) << 23);
+        let mut max_sub = [0.0f32; L];
+        for v in slice.iter_mut() {
+            for l in 0..L {
+                if sub_mask[l] {
+                    v[l] *= up;
+                    max_sub[l] = max_sub[l].max(v[l]);
+                }
+            }
+        }
+        for l in 0..L {
+            if sub_mask[l] {
+                if max_sub[l] <= 0.0 {
+                    out_exp[l] = ZERO_EXP;
+                    scales[l] = 0.0;
+                    need_scale = true;
+                } else {
+                    let raw_exp = ((max_sub[l].to_bits() >> 23) & 0xff) as i32;
+                    let e_max = raw_exp - 127;
+                    scales[l] = f32::from_bits(((127 - e_max) as u32) << 23);
+                    out_exp[l] = base_exp[l] + e_max - 26;
+                    need_scale = true;
+                }
+            }
+        }
+    }
+
+    if need_scale {
+        for v in slice.iter_mut() {
+            for l in 0..L {
+                v[l] *= scales[l];
+            }
+        }
+    }
+    out_exp
+}
+
+struct FbWorkspaceF32<const L: usize> {
+    e_pre_m: Vec<f32>,
+    e_pre_blk_exp: Vec<i32>,
+    post_y_bwd_m: Vec<f32>,
+    post_y_bwd_e: Vec<i32>,
+    emit_hom: Vec<[f32; L]>,
+    emit_coarse: Vec<[f32; L]>,
+    row0: Vec<[f32; L]>,
+    row1: Vec<[f32; L]>,
+    blk0: Vec<[i32; L]>,
+    blk1: Vec<[i32; L]>,
+    row_blk_off: Vec<usize>,
+    fwd: Vec<[f32; L]>,
+    fwd_blk_exp: Vec<[i32; L]>,
+}
+
+impl<const L: usize> Default for FbWorkspaceF32<L> {
+    fn default() -> Self {
+        Self {
+            e_pre_m: Vec::new(),
+            e_pre_blk_exp: Vec::new(),
+            post_y_bwd_m: Vec::new(),
+            post_y_bwd_e: Vec::new(),
+            emit_hom: Vec::new(),
+            emit_coarse: Vec::new(),
+            row0: Vec::new(),
+            row1: Vec::new(),
+            blk0: Vec::new(),
+            blk1: Vec::new(),
+            row_blk_off: Vec::new(),
+            fwd: Vec::new(),
+            fwd_blk_exp: Vec::new(),
+        }
+    }
+}
+
+impl<const L: usize> FbWorkspaceF32<L> {
+    #[inline]
+    fn release_oversized_buffers(&mut self) {
+        let cap_bytes = (self.fwd.capacity()
+            + self.emit_hom.capacity()
+            + self.emit_coarse.capacity())
+            .saturating_mul(L * 4);
+        if cap_bytes > 128 * 1024 * 1024 {
+            self.fwd = Vec::new();
+            self.fwd_blk_exp = Vec::new();
+            self.emit_hom = Vec::new();
+            self.emit_coarse = Vec::new();
+        }
+    }
+}
+
+thread_local! {
+    static WS_F32_1: RefCell<FbWorkspaceF32<1>> = RefCell::new(FbWorkspaceF32::default());
+    static WS_F32_2: RefCell<FbWorkspaceF32<2>> = RefCell::new(FbWorkspaceF32::default());
+    static WS_F32_4: RefCell<FbWorkspaceF32<4>> = RefCell::new(FbWorkspaceF32::default());
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn compute_row_emissions_f32_lanes<const L: usize>(
+    i: usize,
+    elo: usize,
+    ehi: usize,
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    k_alpha: usize,
+    tables: &GlobalRegimeTables,
+    reg_idxs: &[usize; L],
+    c_tilts: &[&[f32]; L],
+    iz_q0s: &[&[f32]; L],
+    out_hom: &mut [[f32; L]],
+    out_coarse: &mut [[f32; L]],
+) {
+    if elo >= ehi {
+        return;
+    }
+    let xi = px.seq.tokens[i] as usize;
+    let qxi = px.qx[i];
+    let rho_x = px.prof.ref_repeat_weight[i];
+    let need_ln_c = rho_x > 0.0625;
+    let tokens_y = &py.seq.tokens;
+    let qy = &py.qy;
+    let m0_f32 = &py.site_m0_f32;
+    let m0_f64 = &py.prof.site_m0_dist;
+    let r_pow_stride = Q_STEPS + 1;
+
+    // Pre-transpose c_tilt[i] and q==0 copula row [xi] into lane-packed stack arrays
+    let mut ct = [[0.0f32; L]; 20];
+    let mut ct_clamped = [[0.0f32; L]; 20];
+    let mut rr = [[0.0f32; L]; 20];
+    let mut ln_c = [[0.0f64; L]; 20];
+    for l in 0..L {
+        let g = reg_idxs[l];
+        let c_row = &c_tilts[l][i * k_alpha..(i + 1) * k_alpha];
+        let r_row = &tables.copulas[g][xi * k_alpha..(xi + 1) * k_alpha];
+        for k in 0..k_alpha {
+            ct[k][l] = c_row[k];
+            ct_clamped[k][l] = c_row[k].max(1e-35);
+            rr[k][l] = (r_row[k].max(1e-35)) as f32;
+            if need_ln_c {
+                ln_c[k][l] = (c_row[k] as f64).max(1e-300).ln();
+            }
+        }
+    }
+
+    if k_alpha == 20 {
+        // Preload q==qxi copula rows ONCE per row when qxi > 0 so qy[j] <= qxi stays 100% vectorized
+        let mut rr_qxi = [[0.0f32; L]; 20];
+        if qxi > 0 {
+            let qu = qxi as usize;
+            for l in 0..L {
+                let g = reg_idxs[l];
+                let r_pow = tables.r_pow_locks[g * r_pow_stride + qu].get_or_init(|| {
+                    let pwr = 1.0 - 0.78 * (qu as f64 / (Q_STEPS as f64));
+                    tables.ln_r_bases[g].iter().map(|&lr| (pwr * lr).exp()).collect()
+                });
+                let r_row = &r_pow[xi * 20..(xi + 1) * 20];
+                for k in 0..20 {
+                    rr_qxi[k][l] = r_row[k].max(1e-35) as f32;
+                }
+            }
+        }
+        let rho_y_thresh = if need_ln_c { 0.0625 / rho_x } else { 2.0 };
+        let site_rep_y = &py.prof.site_repeat_weight;
+
+        for j in elo..ehi {
+            let yj = tokens_y[j] as usize;
+            let o = j - elo;
+            let m0 = &m0_f32[j * 20..(j + 1) * 20];
+            let qyj = qy[j];
+
+            // Coarse emission: 4-accumulator NEON fmla.4s dot product (unless rare rho_bi > 0.25)
+            if need_ln_c && site_rep_y[j] > rho_y_thresh {
+                let rho_bi = (rho_x * site_rep_y[j]).sqrt();
+                let pwr_c = 1.0 - 0.85 * rho_bi;
+                let m0_64 = &m0_f64[j * 20..(j + 1) * 20];
+                for l in 0..L {
+                    let mut z_coarse = 0.0f64;
+                    for k in 0..20 {
+                        z_coarse += m0_64[k] * (pwr_c * ln_c[k][l]).exp();
+                    }
+                    out_coarse[o][l] =
+                        ((pwr_c * ln_c[yj][l]).exp() / z_coarse.max(1e-300)) as f32;
+                }
+            } else {
+                let mut z0 = [0.0f32; L];
+                let mut z1 = [0.0f32; L];
+                let mut z2 = [0.0f32; L];
+                let mut z3 = [0.0f32; L];
+                for k4 in 0..5 {
+                    let k = k4 * 4;
+                    let m_0 = m0[k];
+                    let m_1 = m0[k + 1];
+                    let m_2 = m0[k + 2];
+                    let m_3 = m0[k + 3];
+                    for l in 0..L {
+                        z0[l] = m_0.mul_add(ct[k][l], z0[l]);
+                        z1[l] = m_1.mul_add(ct[k + 1][l], z1[l]);
+                        z2[l] = m_2.mul_add(ct[k + 2][l], z2[l]);
+                        z3[l] = m_3.mul_add(ct[k + 3][l], z3[l]);
+                    }
+                }
+                for l in 0..L {
+                    let z = (z0[l] + z1[l]) + (z2[l] + z3[l]);
+                    out_coarse[o][l] = ct_clamped[yj][l] / z.max(1e-35);
+                }
+            }
+
+            // Fine homology emission
+            if qxi == 0 && qyj == 0 {
+                let iz_idx = j * 20 + xi;
+                for l in 0..L {
+                    out_hom[o][l] = rr[yj][l] * iz_q0s[l][iz_idx];
+                }
+            } else if qyj <= qxi {
+                let mut h0 = [0.0f32; L];
+                let mut h1 = [0.0f32; L];
+                let mut h2 = [0.0f32; L];
+                let mut h3 = [0.0f32; L];
+                for k4 in 0..5 {
+                    let k = k4 * 4;
+                    let m_0 = m0[k];
+                    let m_1 = m0[k + 1];
+                    let m_2 = m0[k + 2];
+                    let m_3 = m0[k + 3];
+                    for l in 0..L {
+                        h0[l] = m_0.mul_add(rr_qxi[k][l], h0[l]);
+                        h1[l] = m_1.mul_add(rr_qxi[k + 1][l], h1[l]);
+                        h2[l] = m_2.mul_add(rr_qxi[k + 2][l], h2[l]);
+                        h3[l] = m_3.mul_add(rr_qxi[k + 3][l], h3[l]);
+                    }
+                }
+                for l in 0..L {
+                    let z = (h0[l] + h1[l]) + (h2[l] + h3[l]);
+                    out_hom[o][l] = rr_qxi[yj][l] / z.max(1e-35);
+                }
+            } else {
+                let q = qyj as usize;
+                let m0_64 = &m0_f64[j * 20..(j + 1) * 20];
+                for l in 0..L {
+                    let g = reg_idxs[l];
+                    let r_pow = tables.r_pow_locks[g * r_pow_stride + q].get_or_init(|| {
+                        let pwr = 1.0 - 0.78 * (q as f64 / (Q_STEPS as f64));
+                        tables.ln_r_bases[g].iter().map(|&lr| (pwr * lr).exp()).collect()
+                    });
+                    let r_row = &r_pow[xi * 20..(xi + 1) * 20];
+                    let inv_z = 1.0 / dot_k_unrolled(m0_64, r_row).max(1e-300);
+                    out_hom[o][l] = (r_row[yj].max(1e-300) * inv_z) as f32;
+                }
+            }
+        }
+        return;
+    }
+
+    for j in elo..ehi {
+        let yj = tokens_y[j] as usize;
+        let q = qxi.max(qy[j]) as usize;
+        let o = j - elo;
+        let m0 = &m0_f32[j * k_alpha..(j + 1) * k_alpha];
+        let m0_64 = &m0_f64[j * k_alpha..(j + 1) * k_alpha];
+        if q == 0 {
+            let iz_idx = j * k_alpha + xi;
+            for l in 0..L {
+                out_hom[o][l] = rr[yj][l] * iz_q0s[l][iz_idx];
+            }
+        } else {
+            for l in 0..L {
+                let g = reg_idxs[l];
+                let r_pow = tables.r_pow_locks[g * r_pow_stride + q].get_or_init(|| {
+                    let pwr = 1.0 - 0.78 * (q as f64 / (Q_STEPS as f64));
+                    tables.ln_r_bases[g].iter().map(|&lr| (pwr * lr).exp()).collect()
+                });
+                let r_row = &r_pow[xi * k_alpha..(xi + 1) * k_alpha];
+                let inv_z = 1.0 / dot_k_unrolled(m0_64, r_row).max(1e-300);
+                out_hom[o][l] = (r_row[yj].max(1e-300) * inv_z) as f32;
+            }
+        }
+        if need_ln_c {
+            let rho_y = py.prof.site_repeat_weight[j];
+            let rho_bi = (rho_x * rho_y).sqrt();
+            if rho_bi > 0.25 {
+                let pwr_c = 1.0 - 0.85 * rho_bi;
+                for l in 0..L {
+                    let mut z_coarse = 0.0f64;
+                    for k in 0..k_alpha {
+                        z_coarse += m0_64[k] * (pwr_c * ln_c[k][l]).exp();
+                    }
+                    out_coarse[o][l] =
+                        ((pwr_c * ln_c[yj][l]).exp() / z_coarse.max(1e-300)) as f32;
+                }
+                continue;
+            }
+        }
+        let mut z = [0.0f32; L];
+        for k in 0..k_alpha {
+            let mk = m0[k];
+            for l in 0..L {
+                z[l] += mk * ct[k][l];
+            }
+        }
+        for l in 0..L {
+            out_coarse[o][l] = ct_clamped[yj][l] / z[l].max(1e-35);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn forward_row_step_f32_lanes<const L: usize>(
+    i: usize,
+    lx: usize,
+    ly: usize,
+    p_shared: &LinearTransducerParams,
+    m_to_m: &[f32; L],
+    m_to_d: &[f32; L],
+    m_to_i: &[f32; L],
+    m_to_bx: &[f32; L],
+    p_lo: usize,
+    p_hi: usize,
+    prev_slice: &[[f32; L]],
+    p_base_j: usize,
+    prev_blk_exp: &[[i32; L]],
+    p_b_lo: usize,
+    c_lo: usize,
+    c_hi: usize,
+    cur_slice: &mut [[f32; L]],
+    c_base_j: usize,
+    cur_blk_exp: &mut [[i32; L]],
+    c_b_lo: usize,
+    e_pre_m: &[f32],
+    e_pre_blk_exp: &[i32],
+    emit_hom: &[[f32; L]],
+    emit_coarse: &[[f32; L]],
+    e_prev_base: usize,
+    e_prev_lo: usize,
+    eof_m: &mut [f64; L],
+    eof_e: &mut [i32; L],
+    post_y_bwd_m: &[f32],
+    post_y_bwd_e: &[i32],
+) {
+    let sx = (if i == 1 { p_shared.sx_0 } else { p_shared.sx_rest }) as f32;
+    let bx_to_by_w = (if i == lx { 1.0 } else { p_shared.bx_to_by }) as f32;
+    let enter_m_sx = sx * (p_shared.enter_m as f32);
+    let enter_bx_sx = sx * (p_shared.enter_bx as f32);
+    let indel_ext = p_shared.indel_ext as f32;
+    let indel_exit = p_shared.indel_exit as f32;
+    let bx_ext = p_shared.bx_ext as f32;
+    let by_ext = p_shared.by_ext as f32;
+    let by_exit = p_shared.by_exit as f32;
+
+    let has_prev = i >= 2 && p_lo <= p_hi;
+    let pb_lo = p_lo >> BLK_SHIFT;
+    let pb_hi = p_hi >> BLK_SHIFT;
+
+    let b_start = c_lo >> BLK_SHIFT;
+    let b_end = c_hi >> BLK_SHIFT;
+
+    for b in b_start..=b_end {
+        let jb_lo = (b << BLK_SHIFT).max(c_lo);
+        let jb_hi = ((b << BLK_SHIFT) | BLK_MASK).min(c_hi);
+        let need_left_block = (jb_lo & BLK_MASK) == 0 && jb_lo > 0;
+
+        let mut e_ref = [ZERO_EXP; L];
+        let ep_b = e_pre_blk_exp[b];
+        if ep_b != ZERO_EXP {
+            e_ref = [ep_b; L];
+        }
+        if need_left_block {
+            let ep_l = e_pre_blk_exp[b - 1];
+            if ep_l != ZERO_EXP {
+                for l in 0..L {
+                    if ep_l > e_ref[l] {
+                        e_ref[l] = ep_l;
+                    }
+                }
+            }
+        }
+        if has_prev {
+            if b >= pb_lo && b <= pb_hi {
+                let pe = prev_blk_exp[b - p_b_lo];
+                for l in 0..L {
+                    if pe[l] != ZERO_EXP && pe[l] > e_ref[l] {
+                        e_ref[l] = pe[l];
+                    }
+                }
+            }
+            if need_left_block && (b - 1) >= pb_lo && (b - 1) <= pb_hi {
+                let pe = prev_blk_exp[(b - 1) - p_b_lo];
+                for l in 0..L {
+                    if pe[l] != ZERO_EXP && pe[l] > e_ref[l] {
+                        e_ref[l] = pe[l];
+                    }
+                }
+            }
+        }
+        if b > b_start {
+            let ce = cur_blk_exp[(b - 1) - c_b_lo];
+            for l in 0..L {
+                if ce[l] != ZERO_EXP && ce[l] > e_ref[l] {
+                    e_ref[l] = ce[l];
+                }
+            }
+        }
+
+        let mut all_zero = true;
+        for l in 0..L {
+            if e_ref[l] != ZERO_EXP {
+                all_zero = false;
+                break;
+            }
+        }
+        if all_zero {
+            cur_blk_exp[b - c_b_lo] = [ZERO_EXP; L];
+            let clear_lo = (jb_lo - c_base_j) * NB;
+            let clear_hi = (jb_hi - c_base_j + 1) * NB;
+            cur_slice[clear_lo..clear_hi].fill([0.0f32; L]);
+            continue;
+        }
+
+        let mut s_ep_same = [0.0f32; L];
+        let mut s_ep_left = [0.0f32; L];
+        let mut s_p_same = [0.0f32; L];
+        let mut s_p_left = [0.0f32; L];
+        let mut s_c_left = [0.0f32; L];
+
+        for l in 0..L {
+            if e_ref[l] == ZERO_EXP {
+                continue;
+            }
+            if ep_b != ZERO_EXP {
+                s_ep_same[l] = ldexp_f32_unit(ep_b - e_ref[l]);
+            }
+            if need_left_block && e_pre_blk_exp[b - 1] != ZERO_EXP {
+                s_ep_left[l] = ldexp_f32_unit(e_pre_blk_exp[b - 1] - e_ref[l]);
+            }
+            if has_prev {
+                if b >= pb_lo && b <= pb_hi {
+                    let pe = prev_blk_exp[b - p_b_lo][l];
+                    if pe != ZERO_EXP {
+                        s_p_same[l] = ldexp_f32_unit(pe - e_ref[l]);
+                    }
+                }
+                if need_left_block && (b - 1) >= pb_lo && (b - 1) <= pb_hi {
+                    let pe = prev_blk_exp[(b - 1) - p_b_lo][l];
+                    if pe != ZERO_EXP {
+                        s_p_left[l] = ldexp_f32_unit(pe - e_ref[l]);
+                    }
+                }
+            }
+            if b > b_start {
+                let ce = cur_blk_exp[(b - 1) - c_b_lo][l];
+                if ce != ZERO_EXP {
+                    s_c_left[l] = ldexp_f32_unit(ce - e_ref[l]);
+                }
+            }
+        }
+
+        let mut hor_m = [0.0f32; L];
+        let mut hor_i = [0.0f32; L];
+        let mut hor_bx = [0.0f32; L];
+        let mut hor_by = [0.0f32; L];
+        if b > b_start {
+            let l_off = (jb_lo - 1 - c_base_j) * NB;
+            for l in 0..L {
+                let sc = s_c_left[l];
+                hor_m[l] = cur_slice[l_off + BM][l] * sc;
+                hor_i[l] = cur_slice[l_off + BI][l] * sc;
+                hor_bx[l] = cur_slice[l_off + BBX][l] * sc;
+                hor_by[l] = cur_slice[l_off + BBY][l] * sc;
+            }
+        }
+
+        let mut blk_max = [0.0f32; L];
+        for j in jb_lo..=jb_hi {
+            let use_left = j == jb_lo && need_left_block;
+            let s_ep_diag = if use_left { s_ep_left } else { s_ep_same };
+            let s_p_diag = if use_left { s_p_left } else { s_p_same };
+
+            let mut cur_m = [0.0f32; L];
+            if j >= 1 {
+                let epm = e_pre_m[j - 1] * enter_m_sx;
+                for l in 0..L {
+                    cur_m[l] = epm * s_ep_diag[l];
+                }
+                if has_prev && (j - 1) >= p_lo && (j - 1) <= p_hi {
+                    let pd = (j - 1 - p_base_j) * NB;
+                    let pm = prev_slice[pd + BM];
+                    let pdel = prev_slice[pd + BD];
+                    let pi = if j > 1 {
+                        prev_slice[pd + BI]
+                    } else {
+                        [0.0f32; L]
+                    };
+                    let pby = prev_slice[pd + BBY];
+                    for l in 0..L {
+                        let diag_sum = pm[l].mul_add(
+                            m_to_m[l],
+                            (pdel[l] + pi[l]).mul_add(indel_exit, pby[l] * by_exit),
+                        );
+                        cur_m[l] = s_p_diag[l].mul_add(diag_sum, cur_m[l]);
+                    }
+                }
+                let eh = emit_hom[e_prev_base + (j - 1 - e_prev_lo)];
+                for l in 0..L {
+                    cur_m[l] *= eh[l];
+                }
+            }
+
+            let mut cur_d = [0.0f32; L];
+            let mut cur_bx = [0.0f32; L];
+            let ep_cur = e_pre_m[j] * enter_bx_sx;
+            for l in 0..L {
+                cur_bx[l] = ep_cur * s_ep_same[l];
+            }
+            if has_prev && j >= p_lo && j <= p_hi {
+                let ps = (j - p_base_j) * NB;
+                let pm = prev_slice[ps + BM];
+                let pdel = prev_slice[ps + BD];
+                let pbx = prev_slice[ps + BBX];
+                for l in 0..L {
+                    let sp = s_p_same[l];
+                    let pm_s = pm[l] * sp;
+                    cur_d[l] = pm_s.mul_add(m_to_d[l], pdel[l] * sp * indel_ext);
+                    cur_bx[l] = pm_s.mul_add(m_to_bx[l], (pbx[l] * sp).mul_add(bx_ext, cur_bx[l]));
+                }
+            }
+
+            let mut cur_i = [0.0f32; L];
+            if i < lx && j > c_lo && j < ly {
+                for l in 0..L {
+                    cur_i[l] = hor_m[l].mul_add(m_to_i[l], hor_i[l] * indel_ext);
+                }
+            }
+
+            let mut cur_by = [0.0f32; L];
+            if j > c_lo {
+                let ec = emit_coarse[e_prev_base + (j - 1 - e_prev_lo)];
+                for l in 0..L {
+                    cur_by[l] = hor_bx[l].mul_add(bx_to_by_w, hor_by[l] * by_ext) * ec[l];
+                }
+            }
+
+            let out_off = (j - c_base_j) * NB;
+            cur_slice[out_off + BM] = cur_m;
+            cur_slice[out_off + BD] = cur_d;
+            cur_slice[out_off + BI] = cur_i;
+            cur_slice[out_off + BBX] = cur_bx;
+            cur_slice[out_off + BBY] = cur_by;
+
+            for l in 0..L {
+                let m1 = cur_m[l].max(cur_d[l]);
+                let m2 = cur_i[l].max(cur_bx[l]);
+                blk_max[l] = blk_max[l].max(m1.max(m2).max(cur_by[l]));
+            }
+
+            hor_m = cur_m;
+            hor_i = cur_i;
+            hor_bx = cur_bx;
+            hor_by = cur_by;
+        }
+
+        let blk_lo = (jb_lo - c_base_j) * NB;
+        let blk_hi = (jb_hi - c_base_j + 1) * NB;
+        let c_exp = normalize_block_slice_f32_lanes_with_max(
+            &mut cur_slice[blk_lo..blk_hi],
+            e_ref,
+            blk_max,
+        );
+        cur_blk_exp[b - c_b_lo] = c_exp;
+
+        let e_bwd_same = post_y_bwd_e[b];
+        if i == lx {
+            let mut blk_post_same = [0.0f32; L];
+        for j in jb_lo..=jb_hi {
+                let off = (j - c_base_j) * NB;
+                let mut c_end = [0.0f32; L];
+                for l in 0..L {
+                    c_end[l] = cur_slice[off + BM][l]
+                        + cur_slice[off + BD][l]
+                        + cur_slice[off + BBY][l] * by_exit;
+                }
+                if j == ly {
+                    for l in 0..L {
+                        if c_exp[l] != ZERO_EXP && c_end[l] > 0.0 {
+                            add_scaled(
+                                &mut eof_m[l],
+                                &mut eof_e[l],
+                                (c_end[l] as f64) * p_shared.coterm_eof,
+                                c_exp[l],
+                            );
+                        }
+                    }
+                } else if (j & BLK_MASK) < BLK_MASK {
+                    let pb = post_y_bwd_m[j + 1];
+                    for l in 0..L {
+                        blk_post_same[l] += c_end[l] * pb;
+                    }
+                } else {
+                    let e_right = post_y_bwd_e[b + 1];
+                    if e_right != ZERO_EXP {
+                        let pb = post_y_bwd_m[j + 1] as f64;
+                        for l in 0..L {
+                            if c_exp[l] != ZERO_EXP && c_end[l] > 0.0 {
+                                add_scaled(
+                                    &mut eof_m[l],
+                                    &mut eof_e[l],
+                                    (c_end[l] as f64) * p_shared.coterm_post * pb,
+                                    c_exp[l] + e_right,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if e_bwd_same != ZERO_EXP {
+                for l in 0..L {
+                    if c_exp[l] != ZERO_EXP && blk_post_same[l] > 0.0 {
+                        add_scaled(
+                            &mut eof_m[l],
+                            &mut eof_e[l],
+                            (blk_post_same[l] as f64) * p_shared.coterm_post,
+                            c_exp[l] + e_bwd_same,
+                        );
+                    }
+                }
+            }
+        } else {
+            let mut blk_post_same = [0.0f32; L];
+            let post_factor = p_shared.m_to_end * p_shared.early_post;
+            let eof_factor = p_shared.m_to_end * p_shared.early_eof;
+        for j in jb_lo..=jb_hi {
+                let off = (j - c_base_j) * NB;
+                let cm = cur_slice[off + BM];
+                if j == ly {
+                    for l in 0..L {
+                        if c_exp[l] != ZERO_EXP && cm[l] > 0.0 {
+                            add_scaled(
+                                &mut eof_m[l],
+                                &mut eof_e[l],
+                                (cm[l] as f64) * eof_factor,
+                                c_exp[l],
+                            );
+                        }
+                    }
+                } else if (j & BLK_MASK) < BLK_MASK {
+                    let pb = post_y_bwd_m[j + 1];
+                    for l in 0..L {
+                        blk_post_same[l] += cm[l] * pb;
+                    }
+                } else {
+                    let e_right = post_y_bwd_e[b + 1];
+                    if e_right != ZERO_EXP {
+                        let pb = post_y_bwd_m[j + 1] as f64;
+                        for l in 0..L {
+                            if c_exp[l] != ZERO_EXP && cm[l] > 0.0 {
+                                add_scaled(
+                                    &mut eof_m[l],
+                                    &mut eof_e[l],
+                                    (cm[l] as f64) * post_factor * pb,
+                                    c_exp[l] + e_right,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if e_bwd_same != ZERO_EXP {
+                for l in 0..L {
+                    if c_exp[l] != ZERO_EXP && blk_post_same[l] > 0.0 {
+                        add_scaled(
+                            &mut eof_m[l],
+                            &mut eof_e[l],
+                            (blk_post_same[l] as f64) * post_factor,
+                            c_exp[l] + e_bwd_same,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_linear_e_pre_f32(
+    p: &LinearTransducerParams,
+    ly: usize,
+    out_m: &mut Vec<f32>,
+    out_e: &mut Vec<i32>,
+) {
+    let mut tmp_m = Vec::with_capacity(ly + 1);
+    build_linear_e_pre(p, ly, &mut tmp_m, out_e);
+    out_m.clear();
+    out_m.extend(tmp_m.into_iter().map(|v| v as f32));
+}
+
+fn build_linear_post_y_bwd_f32(
+    p: &LinearTransducerParams,
+    ly: usize,
+    out_m: &mut Vec<f32>,
+    out_e: &mut Vec<i32>,
+) {
+    let mut tmp_m = Vec::with_capacity(ly + 1);
+    build_linear_post_y_bwd(p, ly, &mut tmp_m, out_e);
+    out_m.clear();
+    out_m.extend(tmp_m.into_iter().map(|v| v as f32));
+}
+
+fn run_forward_f32_lanes_with_ws<const L: usize>(
+    ws: &mut FbWorkspaceF32<L>,
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    corridor: &CorridorBounds,
+    tables: &GlobalRegimeTables,
+    reg_idxs: [usize; L],
+    prior_mean_len: f64,
+) -> [f64; L] {
+    let lx = px.seq.len();
+    let ly = py.seq.len();
+    let k_alpha = px.seq.alphabet_size();
+    if ly == 0 {
+        return [NEG_INF; L];
+    }
+    let p0 = LinearTransducerParams::new(lx, tables.regimes[reg_idxs[0]], prior_mean_len);
+    let mut m_to_m = [0.0f32; L];
+    let mut m_to_d = [0.0f32; L];
+    let mut m_to_i = [0.0f32; L];
+    let mut m_to_bx = [0.0f32; L];
+    for l in 0..L {
+        let pl = LinearTransducerParams::new(lx, tables.regimes[reg_idxs[l]], prior_mean_len);
+        m_to_m[l] = pl.m_to_m as f32;
+        m_to_d[l] = pl.m_to_d as f32;
+        m_to_i[l] = pl.m_to_i as f32;
+        m_to_bx[l] = pl.m_to_bx as f32;
+    }
+
+    let c_tilts: [&[f32]; L] = std::array::from_fn(|l| px.get_local_coarse_f32(reg_idxs[l], tables));
+    let iz_q0s: [&[f32]; L] = std::array::from_fn(|l| py.get_inv_z_q0_f32(reg_idxs[l], tables));
+    let sum_ln_m0_y: f64 = py.prof.site_ln_m0.iter().sum();
+
+    let n_blks = (ly >> BLK_SHIFT) + 1;
+    build_linear_e_pre_f32(&p0, ly, &mut ws.e_pre_m, &mut ws.e_pre_blk_exp);
+    build_linear_post_y_bwd_f32(&p0, ly, &mut ws.post_y_bwd_m, &mut ws.post_y_bwd_e);
+
+    ws.emit_hom.resize(ly, [0.0f32; L]);
+    ws.emit_coarse.resize(ly, [0.0f32; L]);
+    let row_len = (ly + 1) * NB;
+    ws.row0.resize(row_len, [0.0f32; L]);
+    ws.row1.resize(row_len, [0.0f32; L]);
+    ws.blk0.clear();
+    ws.blk0.resize(n_blks, [ZERO_EXP; L]);
+    ws.blk1.clear();
+    ws.blk1.resize(n_blks, [ZERO_EXP; L]);
+
+    let mut eof_m = [0.0f64; L];
+    let mut eof_e = [ZERO_EXP; L];
+
+    let prev_row = &mut ws.row0;
+    let cur_row = &mut ws.row1;
+    let prev_blk = &mut ws.blk0;
+    let cur_blk = &mut ws.blk1;
+
+    for i in 1..=lx {
+        let (p_lo, p_hi) = if i >= 2 {
+            (corridor.j_lo[i - 1], corridor.j_hi[i - 1])
+        } else {
+            (1, 0)
+        };
+        let c_lo = corridor.j_lo[i];
+        let c_hi = corridor.j_hi[i];
+        let r = i - 1;
+        let elo = corridor.emit_lo[r];
+        let ehi = corridor.emit_hi[r];
+        let row_span = ehi.saturating_sub(elo);
+        if row_span > 0 {
+            compute_row_emissions_f32_lanes::<L>(
+                r,
+                elo,
+                ehi,
+                px,
+                py,
+                k_alpha,
+                tables,
+                &reg_idxs,
+                &c_tilts,
+                &iz_q0s,
+                &mut ws.emit_hom[..row_span],
+                &mut ws.emit_coarse[..row_span],
+            );
+        }
+        forward_row_step_f32_lanes::<L>(
+            i,
+            lx,
+            ly,
+            &p0,
+            &m_to_m,
+            &m_to_d,
+            &m_to_i,
+            &m_to_bx,
+            p_lo,
+            p_hi,
+            prev_row,
+            0,
+            prev_blk,
+            0,
+            c_lo,
+            c_hi,
+            cur_row,
+            0,
+            cur_blk,
+            0,
+            &ws.e_pre_m,
+            &ws.e_pre_blk_exp,
+            &ws.emit_hom,
+            &ws.emit_coarse,
+            0,
+            elo,
+            &mut eof_m,
+            &mut eof_e,
+            &ws.post_y_bwd_m,
+            &ws.post_y_bwd_e,
+        );
+        std::mem::swap(prev_row, cur_row);
+        std::mem::swap(prev_blk, cur_blk);
+    }
+
+    let mut out = [NEG_INF; L];
+    for l in 0..L {
+        canon_scalar(&mut eof_m[l], &mut eof_e[l]);
+        let ln_odds = scaled_to_ln(eof_m[l], eof_e[l]);
+        if ln_odds > NEG_INF {
+            out[l] = ln_odds + sum_ln_m0_y;
+        }
+    }
+    out
+}
+
+fn run_forward_1regime_f32(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    corridor: &CorridorBounds,
+    tables: &GlobalRegimeTables,
+    g: usize,
+    prior_mean_len: f64,
+) -> f64 {
+    WS_F32_1.with(|c| {
+        run_forward_f32_lanes_with_ws::<1>(
+            &mut c.borrow_mut(),
+            px,
+            py,
+            corridor,
+            tables,
+            [g],
+            prior_mean_len,
+        )[0]
+    })
+}
+
+fn run_forward_2regimes_f32(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    corridor: &CorridorBounds,
+    tables: &GlobalRegimeTables,
+    regs: [usize; 2],
+    prior_mean_len: f64,
+) -> [f64; 2] {
+    WS_F32_2.with(|c| {
+        run_forward_f32_lanes_with_ws::<2>(
+            &mut c.borrow_mut(),
+            px,
+            py,
+            corridor,
+            tables,
+            regs,
+            prior_mean_len,
+        )
+    })
+}
+
+fn run_forward_4regimes_f32(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    corridor: &CorridorBounds,
+    tables: &GlobalRegimeTables,
+    reg_idxs: [usize; 4],
+    prior_mean_len: f64,
+) -> [f64; 4] {
+    WS_F32_4.with(|c| {
+        run_forward_f32_lanes_with_ws::<4>(
+            &mut c.borrow_mut(),
+            px,
+            py,
+            corridor,
+            tables,
+            reg_idxs,
+            prior_mean_len,
+        )
+    })
+}
+
+fn run_fb_f32_lanes_weighted_with_ws<const L: usize>(
+    ws: &mut FbWorkspaceF32<L>,
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    corridor: &CorridorBounds,
+    tables: &GlobalRegimeTables,
+    reg_idxs: [usize; L],
+    weights: [f64; L],
+    prior_mean_len: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let lx = px.seq.len();
+    let ly = py.seq.len();
+    let k_alpha = px.seq.alphabet_size();
+    let n_emit = corridor.emit_offset[lx];
+    if ly == 0 {
+        return (vec![0.0; n_emit], vec![0.0; lx], vec![0.0; ly]);
+    }
+
+    let p0 = LinearTransducerParams::new(lx, tables.regimes[reg_idxs[0]], prior_mean_len);
+    let mut m_to_m = [0.0f32; L];
+    let mut m_to_d = [0.0f32; L];
+    let mut m_to_i = [0.0f32; L];
+    let mut m_to_bx = [0.0f32; L];
+    for l in 0..L {
+        let pl = LinearTransducerParams::new(lx, tables.regimes[reg_idxs[l]], prior_mean_len);
+        m_to_m[l] = pl.m_to_m as f32;
+        m_to_d[l] = pl.m_to_d as f32;
+        m_to_i[l] = pl.m_to_i as f32;
+        m_to_bx[l] = pl.m_to_bx as f32;
+    }
+
+    let c_tilts: [&[f32]; L] = std::array::from_fn(|l| px.get_local_coarse_f32(reg_idxs[l], tables));
+    let iz_q0s: [&[f32]; L] = std::array::from_fn(|l| py.get_inv_z_q0_f32(reg_idxs[l], tables));
+
+    build_linear_e_pre_f32(&p0, ly, &mut ws.e_pre_m, &mut ws.e_pre_blk_exp);
+    build_linear_post_y_bwd_f32(&p0, ly, &mut ws.post_y_bwd_m, &mut ws.post_y_bwd_e);
+
+    ws.emit_hom.resize(n_emit, [0.0f32; L]);
+    ws.emit_coarse.resize(n_emit, [0.0f32; L]);
+
+    ws.row_blk_off.clear();
+    ws.row_blk_off.reserve(lx + 2);
+    let mut blk_acc = 0usize;
+    ws.row_blk_off.push(0);
+    for i in 0..=lx {
+        let b0 = corridor.j_lo[i] >> BLK_SHIFT;
+        let b1 = corridor.j_hi[i] >> BLK_SHIFT;
+        blk_acc += b1 - b0 + 1;
+        ws.row_blk_off.push(blk_acc);
+    }
+
+    let total_cells = corridor.row_offset[lx + 1];
+    ws.fwd.resize(total_cells * NB, [0.0f32; L]);
+    ws.fwd_blk_exp.clear();
+    ws.fwd_blk_exp.resize(blk_acc, [ZERO_EXP; L]);
+
+    let mut eof_m = [0.0f64; L];
+    let mut eof_e = [ZERO_EXP; L];
+
+    for i in 1..=lx {
+        let e_prev_lo = corridor.emit_lo[i - 1];
+        let e_prev_hi = corridor.emit_hi[i - 1];
+        let e_prev_span = e_prev_hi.saturating_sub(e_prev_lo);
+        let ebase = corridor.emit_offset[i - 1];
+        if e_prev_span > 0 {
+            compute_row_emissions_f32_lanes::<L>(
+                i - 1,
+                e_prev_lo,
+                e_prev_hi,
+                px,
+                py,
+                k_alpha,
+                tables,
+                &reg_idxs,
+                &c_tilts,
+                &iz_q0s,
+                &mut ws.emit_hom[ebase..ebase + e_prev_span],
+                &mut ws.emit_coarse[ebase..ebase + e_prev_span],
+            );
+        }
+
+        let p_lo = corridor.j_lo[i - 1];
+        let p_hi = corridor.j_hi[i - 1];
+        let c_lo = corridor.j_lo[i];
+        let c_hi = corridor.j_hi[i];
+        let (p_start, p_end) = if i >= 2 {
+            (corridor.row_offset[i - 1] * NB, corridor.row_offset[i] * NB)
+        } else {
+            (0, 0)
+        };
+        let c_start = corridor.row_offset[i] * NB;
+        let c_end = corridor.row_offset[i + 1] * NB;
+        let (left_fwd, right_fwd) = ws.fwd.split_at_mut(c_start);
+        let prev_slice = if i >= 2 { &left_fwd[p_start..p_end] } else { &[] };
+        let cur_slice = &mut right_fwd[..(c_end - c_start)];
+
+        let pb_start = ws.row_blk_off[i - 1];
+        let cb_start = ws.row_blk_off[i];
+        let cb_end = ws.row_blk_off[i + 1];
+        let (left_bexp, right_bexp) = ws.fwd_blk_exp.split_at_mut(cb_start);
+        let prev_blk_slice = &left_bexp[pb_start..cb_start];
+        let cur_blk_slice = &mut right_bexp[..(cb_end - cb_start)];
+
+        forward_row_step_f32_lanes::<L>(
+            i,
+            lx,
+            ly,
+            &p0,
+            &m_to_m,
+            &m_to_d,
+            &m_to_i,
+            &m_to_bx,
+            if i >= 2 { p_lo } else { 1 },
+            if i >= 2 { p_hi } else { 0 },
+            prev_slice,
+            p_lo,
+            prev_blk_slice,
+            p_lo >> BLK_SHIFT,
+            c_lo,
+            c_hi,
+            cur_slice,
+            c_lo,
+            cur_blk_slice,
+            c_lo >> BLK_SHIFT,
+            &ws.e_pre_m,
+            &ws.e_pre_blk_exp,
+            &ws.emit_hom,
+            &ws.emit_coarse,
+            ebase,
+            e_prev_lo,
+            &mut eof_m,
+            &mut eof_e,
+            &ws.post_y_bwd_m,
+            &ws.post_y_bwd_e,
+        );
+    }
+
+    let mut inv_eof_m = [0.0f64; L];
+    let mut any_valid = false;
+    for l in 0..L {
+        canon_scalar(&mut eof_m[l], &mut eof_e[l]);
+        if weights[l] > 0.0 && eof_m[l] > 0.0 && eof_e[l] != ZERO_EXP {
+            inv_eof_m[l] = 1.0 / eof_m[l];
+            any_valid = true;
+        }
+    }
+    if !any_valid {
+        ws.release_oversized_buffers();
+        return (vec![0.0; n_emit], vec![0.0; lx], vec![0.0; ly]);
+    }
+
+    let mut max_row_span = 1usize;
+    let mut max_row_blks = 1usize;
+    for r in 1..=lx {
+        let rs = corridor.row_offset[r + 1] - corridor.row_offset[r];
+        if rs > max_row_span {
+            max_row_span = rs;
+        }
+        let rb = ws.row_blk_off[r + 1] - ws.row_blk_off[r];
+        if rb > max_row_blks {
+            max_row_blks = rb;
+        }
+    }
+    ws.row0.resize(max_row_span * NB, [0.0f32; L]);
+    ws.row1.resize(max_row_span * NB, [0.0f32; L]);
+    ws.blk0.clear();
+    ws.blk0.resize(max_row_blks, [ZERO_EXP; L]);
+    ws.blk1.clear();
+    ws.blk1.resize(max_row_blks, [ZERO_EXP; L]);
+
+    let mut post_fine_banded = vec![0.0f64; n_emit];
+    let mut post_bx = vec![0.0f64; lx];
+    let mut post_by_lanes = vec![[0.0f64; L]; ly];
+
+    let by_ext = p0.by_ext as f32;
+    let by_exit = p0.by_exit as f32;
+    let bx_ext = p0.bx_ext as f32;
+    let bx_to_by = p0.bx_to_by as f32;
+    let indel_ext = p0.indel_ext as f32;
+    let indel_exit = p0.indel_exit as f32;
+    let coterm_eof = p0.coterm_eof as f32;
+    let coterm_post = p0.coterm_post as f32;
+    let m_to_end_eof = (p0.m_to_end * p0.early_eof) as f32;
+    let m_to_end_post = (p0.m_to_end * p0.early_post) as f32;
+
+    for i in (1..=lx).rev() {
+        let e_prev_lo = corridor.emit_lo[i - 1];
+        let e_prev_hi = corridor.emit_hi[i - 1];
+        let ebase = corridor.emit_offset[i - 1];
+        let e_cur_lo = if i < lx { corridor.emit_lo[i] } else { 0 };
+        let e_cur_base = if i < lx { corridor.emit_offset[i] } else { 0 };
+
+        let c_lo = corridor.j_lo[i];
+        let c_hi = corridor.j_hi[i];
+        let b_start = c_lo >> BLK_SHIFT;
+        let b_end = c_hi >> BLK_SHIFT;
+
+        let c_row_off = corridor.row_offset[i];
+        let cur_span = corridor.row_offset[i + 1] - c_row_off;
+        let c_blk_off = ws.row_blk_off[i];
+        let cur_blk_span = ws.row_blk_off[i + 1] - c_blk_off;
+
+        let (n_lo, n_hi, next_span, next_blk_span) = if i < lx {
+            (
+                corridor.j_lo[i + 1],
+                corridor.j_hi[i + 1],
+                corridor.row_offset[i + 2] - corridor.row_offset[i + 1],
+                ws.row_blk_off[i + 2] - ws.row_blk_off[i + 1],
+            )
+        } else {
+            (1, 0, 0, 0)
+        };
+        let n_b_lo = n_lo >> BLK_SHIFT;
+        let n_b_hi = n_hi >> BLK_SHIFT;
+
+        let cur_slice = &mut ws.row0[..cur_span * NB];
+        let cur_blk_slice = &mut ws.blk0[..cur_blk_span];
+        let next_slice = &ws.row1[..next_span * NB];
+        let next_blk_slice = &ws.blk1[..next_blk_span];
+        let fwd_row_base = c_row_off * NB;
+        let mut bx_acc = [0.0f64; L];
+
+        for b in (b_start..=b_end).rev() {
+            let jb_lo = (b << BLK_SHIFT).max(c_lo);
+            let jb_hi = ((b << BLK_SHIFT) | BLK_MASK).min(c_hi);
+            let need_right_block = (jb_hi & BLK_MASK) == BLK_MASK && jb_hi < ly;
+
+            let mut e_ref = [ZERO_EXP; L];
+            if jb_hi == ly {
+                e_ref = [0; L];
+            }
+            if (jb_lo & BLK_MASK) < BLK_MASK && jb_lo < ly {
+                let pe = ws.post_y_bwd_e[b];
+                if pe != ZERO_EXP {
+                    for l in 0..L {
+                        if e_ref[l] == ZERO_EXP || pe > e_ref[l] {
+                            e_ref[l] = pe;
+                        }
+                    }
+                }
+            }
+            if need_right_block {
+                let pe = ws.post_y_bwd_e[b + 1];
+                if pe != ZERO_EXP {
+                    for l in 0..L {
+                        if e_ref[l] == ZERO_EXP || pe > e_ref[l] {
+                            e_ref[l] = pe;
+                        }
+                    }
+                }
+            }
+            if b < b_end {
+                let ce = cur_blk_slice[(b + 1) - b_start];
+                for l in 0..L {
+                    if ce[l] != ZERO_EXP && (e_ref[l] == ZERO_EXP || ce[l] > e_ref[l]) {
+                        e_ref[l] = ce[l];
+                    }
+                }
+            }
+            if i < lx {
+                if b >= n_b_lo && b <= n_b_hi {
+                    let ne = next_blk_slice[b - n_b_lo];
+                    for l in 0..L {
+                        if ne[l] != ZERO_EXP && (e_ref[l] == ZERO_EXP || ne[l] > e_ref[l]) {
+                            e_ref[l] = ne[l];
+                        }
+                    }
+                }
+                if need_right_block && (b + 1) >= n_b_lo && (b + 1) <= n_b_hi {
+                    let ne = next_blk_slice[(b + 1) - n_b_lo];
+                    for l in 0..L {
+                        if ne[l] != ZERO_EXP && (e_ref[l] == ZERO_EXP || ne[l] > e_ref[l]) {
+                            e_ref[l] = ne[l];
+                        }
+                    }
+                }
+            }
+
+            let mut all_zero = true;
+            for l in 0..L {
+                if e_ref[l] != ZERO_EXP {
+                    all_zero = false;
+                    break;
+                }
+            }
+            if all_zero {
+                cur_blk_slice[b - b_start] = [ZERO_EXP; L];
+                let clear_lo = (jb_lo - c_lo) * NB;
+                let clear_hi = (jb_hi - c_lo + 1) * NB;
+                cur_slice[clear_lo..clear_hi].fill([0.0f32; L]);
+                continue;
+            }
+
+            let mut s_eof = [0.0f32; L];
+            let mut s_py_same = [0.0f32; L];
+            let mut s_py_right = [0.0f32; L];
+            let mut s_c_right = [0.0f32; L];
+            let mut s_n_same = [0.0f32; L];
+            let mut s_n_right = [0.0f32; L];
+
+            for l in 0..L {
+                if e_ref[l] == ZERO_EXP {
+                    continue;
+                }
+                s_eof[l] = ldexp_f32_unit(-e_ref[l]);
+                if (jb_lo & BLK_MASK) < BLK_MASK && jb_lo < ly && ws.post_y_bwd_e[b] != ZERO_EXP {
+                    s_py_same[l] = ldexp_f32_unit(ws.post_y_bwd_e[b] - e_ref[l]);
+                }
+                if need_right_block && ws.post_y_bwd_e[b + 1] != ZERO_EXP {
+                    s_py_right[l] = ldexp_f32_unit(ws.post_y_bwd_e[b + 1] - e_ref[l]);
+                }
+                if b < b_end {
+                    let ce = cur_blk_slice[(b + 1) - b_start][l];
+                    if ce != ZERO_EXP {
+                        s_c_right[l] = ldexp_f32_unit(ce - e_ref[l]);
+                    }
+                }
+                if i < lx {
+                    if b >= n_b_lo && b <= n_b_hi {
+                        let ne = next_blk_slice[b - n_b_lo][l];
+                        if ne != ZERO_EXP {
+                            s_n_same[l] = ldexp_f32_unit(ne - e_ref[l]);
+                        }
+                    }
+                    if need_right_block && (b + 1) >= n_b_lo && (b + 1) <= n_b_hi {
+                        let ne = next_blk_slice[(b + 1) - n_b_lo][l];
+                        if ne != ZERO_EXP {
+                            s_n_right[l] = ldexp_f32_unit(ne - e_ref[l]);
+                        }
+                    }
+                }
+            }
+
+            let mut right_bi = [0.0f32; L];
+            let mut right_bby = [0.0f32; L];
+            if b < b_end {
+                let r_off = (jb_hi + 1 - c_lo) * NB;
+                for l in 0..L {
+                    right_bi[l] = cur_slice[r_off + BI][l] * s_c_right[l];
+                    right_bby[l] = cur_slice[r_off + BBY][l] * s_c_right[l];
+                }
+            }
+
+            let mut bwd_blk_max = [0.0f32; L];
+            for j in (jb_lo..=jb_hi).rev() {
+                let in_next_same = i < lx && j >= n_lo && j <= n_hi;
+                let in_next_diag = i < lx && j < ly && (j + 1) >= n_lo && (j + 1) <= n_hi;
+                let in_cur_right = j < c_hi && j < ly;
+                let use_right = (j & BLK_MASK) == BLK_MASK;
+
+                let mut py_term = [0.0f32; L];
+                if j < ly {
+                    let s_py = if use_right { s_py_right } else { s_py_same };
+                    let pb = ws.post_y_bwd_m[j + 1];
+                    for l in 0..L {
+                        py_term[l] = pb * s_py[l];
+                    }
+                }
+                let ec_prev = if in_cur_right {
+                    ws.emit_coarse[ebase + (j - e_prev_lo)]
+                } else {
+                    [0.0f32; L]
+                };
+                let mut eh_bm_next = [0.0f32; L];
+                if in_next_diag {
+                    let s_nd = if use_right { s_n_right } else { s_n_same };
+                    let bm_off = (j + 1 - n_lo) * NB;
+                    let eh = ws.emit_hom[e_cur_base + (j - e_cur_lo)];
+                    let bm_n = next_slice[bm_off + BM];
+                    for l in 0..L {
+                        eh_bm_next[l] = eh[l] * bm_n[l] * s_nd[l];
+                    }
+                }
+
+                let mut v_bby = [0.0f32; L];
+                if j >= 1 {
+                    if in_cur_right {
+                        for l in 0..L {
+                            v_bby[l] += by_ext * ec_prev[l] * right_bby[l];
+                        }
+                    }
+                    if i == lx {
+                        if j == ly {
+                            for l in 0..L {
+                                v_bby[l] += by_exit * coterm_eof * s_eof[l];
+                            }
+                        }
+                        if j < ly {
+                            for l in 0..L {
+                                v_bby[l] += by_exit * coterm_post * py_term[l];
+                            }
+                        }
+                    } else if in_next_diag {
+                        for l in 0..L {
+                            v_bby[l] += by_exit * eh_bm_next[l];
+                        }
+                    }
+                }
+
+                let mut v_bbx = [0.0f32; L];
+                if i == lx {
+                    if in_cur_right {
+                        for l in 0..L {
+                            v_bbx[l] = ec_prev[l] * right_bby[l];
+                        }
+                    }
+                } else {
+                    if in_next_same {
+                        let n_off = (j - n_lo) * NB;
+                        let n_bbx = next_slice[n_off + BBX];
+                        for l in 0..L {
+                            v_bbx[l] += bx_ext * n_bbx[l] * s_n_same[l];
+                        }
+                    }
+                    if in_cur_right {
+                        for l in 0..L {
+                            v_bbx[l] += bx_to_by * ec_prev[l] * right_bby[l];
+                        }
+                    }
+                }
+
+                let mut v_bi = [0.0f32; L];
+                if i < lx && j >= 1 {
+                    if in_cur_right {
+                        for l in 0..L {
+                            v_bi[l] += indel_ext * right_bi[l];
+                        }
+                    }
+                    if in_next_diag {
+                        for l in 0..L {
+                            v_bi[l] += indel_exit * eh_bm_next[l];
+                        }
+                    }
+                }
+
+                let mut v_bd = [0.0f32; L];
+                if i == lx {
+                    if j == ly {
+                        for l in 0..L {
+                            v_bd[l] += coterm_eof * s_eof[l];
+                        }
+                    }
+                    if j < ly {
+                        for l in 0..L {
+                            v_bd[l] += coterm_post * py_term[l];
+                        }
+                    }
+                } else {
+                    if in_next_same {
+                        let n_off = (j - n_lo) * NB;
+                        let n_bd = next_slice[n_off + BD];
+                        for l in 0..L {
+                            v_bd[l] += indel_ext * n_bd[l] * s_n_same[l];
+                        }
+                    }
+                    if in_next_diag {
+                        for l in 0..L {
+                            v_bd[l] += indel_exit * eh_bm_next[l];
+                        }
+                    }
+                }
+
+                let mut v_bm = [0.0f32; L];
+                if j >= 1 {
+                    if i == lx {
+                        if j == ly {
+                            for l in 0..L {
+                                v_bm[l] += coterm_eof * s_eof[l];
+                            }
+                        }
+                        if j < ly {
+                            for l in 0..L {
+                                v_bm[l] += coterm_post * py_term[l];
+                            }
+                        }
+                    } else {
+                        if j == ly {
+                            for l in 0..L {
+                                v_bm[l] += m_to_end_eof * s_eof[l];
+                            }
+                        }
+                        if j < ly {
+                            for l in 0..L {
+                                v_bm[l] += m_to_end_post * py_term[l];
+                            }
+                        }
+                        if in_next_same {
+                            let n_off = (j - n_lo) * NB;
+                            let n_bd = next_slice[n_off + BD];
+                            let n_bbx = next_slice[n_off + BBX];
+                            for l in 0..L {
+                                let sn = s_n_same[l];
+                                v_bm[l] += (m_to_d[l] * n_bd[l] + m_to_bx[l] * n_bbx[l]) * sn;
+                            }
+                        }
+                        if in_cur_right {
+                            for l in 0..L {
+                                v_bm[l] += m_to_i[l] * right_bi[l];
+                            }
+                        }
+                        if in_next_diag {
+                            for l in 0..L {
+                                v_bm[l] += m_to_m[l] * eh_bm_next[l];
+                            }
+                        }
+                    }
+                }
+
+                let cur_off = (j - c_lo) * NB;
+                cur_slice[cur_off + BBY] = v_bby;
+                cur_slice[cur_off + BBX] = v_bbx;
+                cur_slice[cur_off + BI] = v_bi;
+                cur_slice[cur_off + BD] = v_bd;
+                cur_slice[cur_off + BM] = v_bm;
+
+                for l in 0..L {
+                    let m1 = v_bm[l].max(v_bd[l]);
+                    let m2 = v_bi[l].max(v_bbx[l]);
+                    bwd_blk_max[l] = bwd_blk_max[l].max(m1.max(m2).max(v_bby[l]));
+                }
+
+                right_bi = v_bi;
+                right_bby = v_bby;
+            }
+
+            let blk_lo = (jb_lo - c_lo) * NB;
+            let blk_hi = (jb_hi - c_lo + 1) * NB;
+            let be = normalize_block_slice_f32_lanes_with_max(
+                &mut cur_slice[blk_lo..blk_hi],
+                e_ref,
+                bwd_blk_max,
+            );
+            cur_blk_slice[b - b_start] = be;
+
+            let fe = ws.fwd_blk_exp[c_blk_off + (b - b_start)];
+            let mut s_lane = [0.0f64; L];
+            let mut any_lane = false;
+            for l in 0..L {
+                if inv_eof_m[l] > 0.0 && fe[l] != ZERO_EXP && be[l] != ZERO_EXP {
+                    s_lane[l] = ldexp_f64(inv_eof_m[l], fe[l] + be[l] - eof_e[l]);
+                    any_lane = true;
+                }
+            }
+            if any_lane {
+                let mut bx_blk_sum = [0.0f64; L];
+        for j in jb_lo..=jb_hi {
+                    let rel = (j - c_lo) * NB;
+                    let f_bbx = ws.fwd[fwd_row_base + rel + BBX];
+                    let b_bbx = cur_slice[rel + BBX];
+                    for l in 0..L {
+                        bx_blk_sum[l] += (f_bbx[l] as f64) * (b_bbx[l] as f64);
+                    }
+                }
+                for l in 0..L {
+                    bx_acc[l] += bx_blk_sum[l] * s_lane[l];
+                }
+
+                let em_j_lo = jb_lo.max(e_prev_lo + 1);
+                let em_j_hi = jb_hi.min(e_prev_hi);
+                for j in em_j_lo..=em_j_hi {
+                    let j_emit = j - 1;
+                    let rel = (j - c_lo) * NB;
+                    let f_off = fwd_row_base + rel;
+                    let f_bm = ws.fwd[f_off + BM];
+                    let b_bm = cur_slice[rel + BM];
+                    let f_bby = ws.fwd[f_off + BBY];
+                    let b_bby = cur_slice[rel + BBY];
+                    let mut p_fine_w = 0.0f64;
+                    for l in 0..L {
+                        if s_lane[l] > 0.0 {
+                            let pf = ((f_bm[l] as f64) * (b_bm[l] as f64) * s_lane[l])
+                                .clamp(0.0, 1.0);
+                            p_fine_w += weights[l] * pf;
+                            post_by_lanes[j_emit][l] +=
+                                (f_bby[l] as f64) * (b_bby[l] as f64) * s_lane[l];
+                        }
+                    }
+                    post_fine_banded[ebase + (j_emit - e_prev_lo)] = p_fine_w;
+                }
+            }
+        }
+
+        let mut bx_w = 0.0f64;
+        for l in 0..L {
+            if weights[l] > 0.0 {
+                bx_w += weights[l] * bx_acc[l].clamp(0.0, 1.0);
+            }
+        }
+        post_bx[i - 1] = bx_w;
+        std::mem::swap(&mut ws.row0, &mut ws.row1);
+        std::mem::swap(&mut ws.blk0, &mut ws.blk1);
+    }
+
+    let mut post_by = vec![0.0f64; ly];
+    for j in 0..ly {
+        let mut by_w = 0.0f64;
+        for l in 0..L {
+            if weights[l] > 0.0 {
+                by_w += weights[l] * post_by_lanes[j][l].clamp(0.0, 1.0);
+            }
+        }
+        post_by[j] = by_w;
+    }
+    ws.release_oversized_buffers();
+    (post_fine_banded, post_bx, post_by)
+}
+
+fn run_fb_f32_weighted(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    corridor: &CorridorBounds,
+    tables: &GlobalRegimeTables,
+    active_regimes: &[(usize, f64)],
+    prior_mean_len: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    match active_regimes.len() {
+        1 => WS_F32_1.with(|c| {
+            run_fb_f32_lanes_weighted_with_ws::<1>(
+                &mut c.borrow_mut(),
+                px,
+                py,
+                corridor,
+                tables,
+                [active_regimes[0].0],
+                [active_regimes[0].1],
+                prior_mean_len,
+            )
+        }),
+        2 => WS_F32_2.with(|c| {
+            run_fb_f32_lanes_weighted_with_ws::<2>(
+                &mut c.borrow_mut(),
+                px,
+                py,
+                corridor,
+                tables,
+                [active_regimes[0].0, active_regimes[1].0],
+                [active_regimes[0].1, active_regimes[1].1],
+                prior_mean_len,
+            )
+        }),
+        _ => {
+            let g0 = active_regimes[0].0;
+            let mut regs = [g0; 4];
+            let mut ws = [0.0f64; 4];
+            for (k, &(g, w)) in active_regimes.iter().take(4).enumerate() {
+                regs[k] = g;
+                ws[k] = w;
+            }
+            WS_F32_4.with(|c| {
+                run_fb_f32_lanes_weighted_with_ws::<4>(
+                    &mut c.borrow_mut(),
+                    px,
+                    py,
+                    corridor,
+                    tables,
+                    regs,
+                    ws,
+                    prior_mean_len,
+                )
+            })
+        }
+    }
 }
 
 /// Exact analytical check that all outgoing probabilities over Y \in \Sigma^{0..=max_ly} sum to 1.0!
@@ -5892,54 +7621,94 @@ pub fn populate_pair_posteriors_prepared(
     let mut bubble_post_y = vec![0.0f64; ly];
 
     let r_pow_stride = Q_STEPS + 1;
-    for &(g, wn) in &state.active_regimes {
-        let r_locks = &tables.r_pow_locks[g * r_pow_stride..(g + 1) * r_pow_stride];
-        let fb_xy = run_forward_backward_regime_corridor_cached(
+    let use_f32_post = !px.seq.has_ambig
+        && !py.seq.has_ambig
+        && px.seq.alphabet_size() <= 20
+        && state.active_regimes.len() <= 4;
+
+    if use_f32_post {
+        let (pf_xy, bx_xy, by_xy) = run_fb_f32_weighted(
             px,
             py,
             &corridor_xy,
-            px.get_local_coarse(g, tables),
-            &tables.copulas[g],
-            &tables.ln_r_bases[g],
-            Some(r_locks),
-            Some(py.get_inv_z_q0(g, tables)),
-            tables.regimes[g],
+            tables,
+            &state.active_regimes,
             PRIOR_MEAN_LEN,
-            true,
         );
-        let fb_yx = run_forward_backward_regime_corridor_cached(
+        let (pf_yx, bx_yx, by_yx) = run_fb_f32_weighted(
             py,
             px,
             &corridor_yx,
-            py.get_local_coarse(g, tables),
-            &tables.copulas[g],
-            &tables.ln_r_bases[g],
-            Some(r_locks),
-            Some(px.get_inv_z_q0(g, tables)),
-            tables.regimes[g],
+            tables,
+            &state.active_regimes,
             PRIOR_MEAN_LEN,
-            true,
         );
-
-        if fb_xy.post_fine_banded.len() != n_emit
-            || fb_yx.post_fine_banded.len() != corridor_yx.emit_offset[ly]
-        {
-            continue;
-        }
-
-        for i in 0..lx {
-            bubble_post_x[i] += wn * 0.5 * (fb_xy.post_bx[i] + fb_yx.post_by[i]);
-            let elo = corridor_xy.emit_lo[i];
-            let ehi = corridor_xy.emit_hi[i];
-            let eb = corridor_xy.emit_offset[i];
-            for j in elo..ehi {
-                let p_xy = fb_xy.post_fine_banded[eb + (j - elo)];
-                let p_yx = fb_yx.post_fine_banded[corridor_yx.emit_idx(j, i)];
-                post_fine_banded[eb + (j - elo)] += wn * 0.5 * (p_xy + p_yx);
+        if pf_xy.len() == n_emit && pf_yx.len() == corridor_yx.emit_offset[ly] {
+            for i in 0..lx {
+                bubble_post_x[i] = 0.5 * (bx_xy[i] + by_yx[i]);
+                let elo = corridor_xy.emit_lo[i];
+                let ehi = corridor_xy.emit_hi[i];
+                let eb = corridor_xy.emit_offset[i];
+                for j in elo..ehi {
+                    let p_xy = pf_xy[eb + (j - elo)];
+                    let p_yx = pf_yx[corridor_yx.emit_idx(j, i)];
+                    post_fine_banded[eb + (j - elo)] = 0.5 * (p_xy + p_yx);
+                }
+            }
+            for j in 0..ly {
+                bubble_post_y[j] = 0.5 * (by_xy[j] + bx_yx[j]);
             }
         }
-        for j in 0..ly {
-            bubble_post_y[j] += wn * 0.5 * (fb_xy.post_by[j] + fb_yx.post_bx[j]);
+    } else {
+        for &(g, wn) in &state.active_regimes {
+            let r_locks = &tables.r_pow_locks[g * r_pow_stride..(g + 1) * r_pow_stride];
+            let fb_xy = run_forward_backward_regime_corridor_cached(
+                px,
+                py,
+                &corridor_xy,
+                px.get_local_coarse(g, tables),
+                &tables.copulas[g],
+                &tables.ln_r_bases[g],
+                Some(r_locks),
+                Some(py.get_inv_z_q0(g, tables)),
+                tables.regimes[g],
+                PRIOR_MEAN_LEN,
+                true,
+            );
+            let fb_yx = run_forward_backward_regime_corridor_cached(
+                py,
+                px,
+                &corridor_yx,
+                py.get_local_coarse(g, tables),
+                &tables.copulas[g],
+                &tables.ln_r_bases[g],
+                Some(r_locks),
+                Some(px.get_inv_z_q0(g, tables)),
+                tables.regimes[g],
+                PRIOR_MEAN_LEN,
+                true,
+            );
+
+            if fb_xy.post_fine_banded.len() != n_emit
+                || fb_yx.post_fine_banded.len() != corridor_yx.emit_offset[ly]
+            {
+                continue;
+            }
+
+            for i in 0..lx {
+                bubble_post_x[i] += wn * 0.5 * (fb_xy.post_bx[i] + fb_yx.post_by[i]);
+                let elo = corridor_xy.emit_lo[i];
+                let ehi = corridor_xy.emit_hi[i];
+                let eb = corridor_xy.emit_offset[i];
+                for j in elo..ehi {
+                    let p_xy = fb_xy.post_fine_banded[eb + (j - elo)];
+                    let p_yx = fb_yx.post_fine_banded[corridor_yx.emit_idx(j, i)];
+                    post_fine_banded[eb + (j - elo)] += wn * 0.5 * (p_xy + p_yx);
+                }
+            }
+            for j in 0..ly {
+                bubble_post_y[j] += wn * 0.5 * (fb_xy.post_by[j] + fb_yx.post_bx[j]);
+            }
         }
     }
 
@@ -6105,6 +7874,115 @@ pub fn evaluate_pair_homology_prepared(
         ln_p_yx_slot[g] = Some(ln_prior_reg + fb_yx.ln_prob_y_given_x - ln_path_yx);
     };
 
+    let use_f32_batch8 = !px.seq.has_ambig
+        && !py.seq.has_ambig
+        && px.seq.alphabet_size() <= 20
+        && n_reg == 8;
+
+    // Fast-path 4-lane NEON f32 SIMD Forward marginalization over all 8 protein/DNA regimes:
+    // Avoids scalar f64 early-reject sweeps entirely; evaluates the 4-point skeleton [1, 3, 5, 7]
+    // in the primary direction first, mirrors on clearly non-homologous pairs (< -14 nats), and
+    // evaluates all 8 regimes symmetrically on homologous/borderline pairs!
+    if use_f32_batch8 {
+        let eval_dir4 = |regs: [usize; 4], is_xy: bool, slot: &mut [Option<f64>]| {
+            let p_v = if is_xy {
+                run_forward_4regimes_f32(px, py, &corridor_xy, tables, regs, PRIOR_MEAN_LEN)
+            } else {
+                run_forward_4regimes_f32(py, px, &corridor_yx, tables, regs, PRIOR_MEAN_LEN)
+            };
+            for l in 0..4 {
+                let g = regs[l];
+                let reg = tables.regimes[g];
+                let ln_path = if is_xy {
+                    compute_ln_path_partition(lx, ly, reg, PRIOR_MEAN_LEN)
+                } else {
+                    compute_ln_path_partition(ly, lx, reg, PRIOR_MEAN_LEN)
+                };
+                slot[g] = Some(ln_prior_reg + p_v[l] - ln_path);
+            }
+        };
+        let skel = [1usize, 3, 5, 7];
+        if use_xy_primary {
+            eval_dir4(skel, true, &mut ln_p_xy_all);
+        } else {
+            eval_dir4(skel, false, &mut ln_p_yx_all);
+        }
+        let prim_vals: [f64; 4] = std::array::from_fn(|k| {
+            if use_xy_primary {
+                ln_p_xy_all[skel[k]].unwrap_or(NEG_INF)
+            } else {
+                ln_p_yx_all[skel[k]].unwrap_or(NEG_INF)
+            }
+        });
+        let prim_gain = if use_xy_primary {
+            l0_y + logsumexp_slice(&prim_vals) - len_nats_y - fs_extra_nats
+        } else {
+            l0_x + logsumexp_slice(&prim_vals) - len_nats_x - fs_extra_nats
+        };
+        if use_xy_primary {
+            eval_dir4(skel, false, &mut ln_p_yx_all);
+        } else {
+            eval_dir4(skel, true, &mut ln_p_xy_all);
+        }
+        let skel_xy: [f64; 4] = std::array::from_fn(|k| ln_p_xy_all[skel[k]].unwrap_or(NEG_INF));
+        let skel_yx: [f64; 4] = std::array::from_fn(|k| ln_p_yx_all[skel[k]].unwrap_or(NEG_INF));
+        let prelim_hom = 0.5
+            * ((l0_x + len_nats_y - logsumexp_slice(&skel_xy))
+                + (l0_y + len_nats_x - logsumexp_slice(&skel_yx)))
+            + fs_extra_nats;
+        let prelim_gain = null_joint_nats - prelim_hom;
+        if compute_posteriors || (prim_gain >= -14.0 && prelim_gain > -8.0) {
+            // Refine ONLY the missing neighbor regime(s) bracketing the top peak(s) from [1, 3, 5, 7],
+            // using narrow 1-lane or 2-lane f32 sweeps instead of wasting all 4 lanes on dead regimes!
+            let mut ranked_skel: [(f64, usize); 4] = std::array::from_fn(|k| {
+                (0.5 * (skel_xy[k] + skel_yx[k]), skel[k])
+            });
+            ranked_skel.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let max_s = ranked_skel[0].0;
+            let mut neigh = Vec::with_capacity(4);
+            for (idx_p, &(vs, gp)) in ranked_skel.iter().take(2).enumerate() {
+                if idx_p == 0 || vs >= max_s - 8.0 {
+                    let lo = gp.saturating_sub(1);
+                    let hi = (gp + 1).min(n_reg - 1);
+                    if ln_p_xy_all[lo].is_none() {
+                        neigh.push(lo);
+                    }
+                    if ln_p_xy_all[hi].is_none() {
+                        neigh.push(hi);
+                    }
+                }
+            }
+            neigh.sort_unstable();
+            neigh.dedup();
+            match neigh.len() {
+                0 => {}
+                1 => {
+                    let g = neigh[0];
+                    let reg = tables.regimes[g];
+                    let p_xy = run_forward_1regime_f32(px, py, &corridor_xy, tables, g, PRIOR_MEAN_LEN);
+                    let p_yx = run_forward_1regime_f32(py, px, &corridor_yx, tables, g, PRIOR_MEAN_LEN);
+                    ln_p_xy_all[g] = Some(ln_prior_reg + p_xy - compute_ln_path_partition(lx, ly, reg, PRIOR_MEAN_LEN));
+                    ln_p_yx_all[g] = Some(ln_prior_reg + p_yx - compute_ln_path_partition(ly, lx, reg, PRIOR_MEAN_LEN));
+                }
+                2 => {
+                    let regs = [neigh[0], neigh[1]];
+                    let p_xy = run_forward_2regimes_f32(px, py, &corridor_xy, tables, regs, PRIOR_MEAN_LEN);
+                    let p_yx = run_forward_2regimes_f32(py, px, &corridor_yx, tables, regs, PRIOR_MEAN_LEN);
+                    for l in 0..2 {
+                        let g = regs[l];
+                        let reg = tables.regimes[g];
+                        ln_p_xy_all[g] = Some(ln_prior_reg + p_xy[l] - compute_ln_path_partition(lx, ly, reg, PRIOR_MEAN_LEN));
+                        ln_p_yx_all[g] = Some(ln_prior_reg + p_yx[l] - compute_ln_path_partition(ly, lx, reg, PRIOR_MEAN_LEN));
+                    }
+                }
+                _ => {
+                    let comp = [0usize, 2, 4, 6];
+                    eval_dir4(comp, true, &mut ln_p_xy_all);
+                    eval_dir4(comp, false, &mut ln_p_yx_all);
+                }
+            }
+        }
+    } else {
     // Fast non-homolog rejection screen when no anchor chain exists on long sequences
     if !corridor_xy.is_anchored && lx.min(ly) > 120 {
         let g_mid = n_reg / 2;
@@ -6333,6 +8211,7 @@ pub fn evaluate_pair_homology_prepared(
             eval_xy(g, &mut ln_p_xy_all);
             eval_yx(g, &mut ln_p_yx_all);
         }
+    }
     }
 
     let mut eval_xy_vals = Vec::with_capacity(n_reg);

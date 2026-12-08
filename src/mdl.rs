@@ -149,6 +149,35 @@ pub fn exchangeable_dirichlet_frac_ln_prob(counts: &[f64], alpha: &[f64]) -> f64
     ln_p
 }
 
+/// Fast-path fractional Dirichlet-Multinomial log marginal likelihood using precomputed
+/// `alpha_0 = sum(alpha)`, `lgamma_alpha_0 = lgamma(alpha_0)`, and `lgamma_alpha[k] = lgamma(alpha[k])`.
+#[inline]
+pub fn exchangeable_dirichlet_frac_ln_prob_precomp(
+    counts: &[f64],
+    alpha: &[f64],
+    alpha_0: f64,
+    lgamma_alpha_0: f64,
+    lgamma_alpha: &[f64],
+) -> f64 {
+    debug_assert_eq!(counts.len(), alpha.len());
+    debug_assert_eq!(counts.len(), lgamma_alpha.len());
+    let mut n_tot = 0.0;
+    for &c in counts {
+        n_tot += c;
+    }
+    if n_tot <= 1e-12 {
+        return 0.0;
+    }
+    let mut ln_p = lgamma_alpha_0 - lgamma(alpha_0 + n_tot);
+    for k in 0..counts.len() {
+        let c = counts[k];
+        if c > 1e-12 {
+            ln_p += lgamma(alpha[k] + c) - lgamma_alpha[k];
+        }
+    }
+    ln_p
+}
+
 /// Causal single-sequence baseline compressor M_0(X):
 /// Combines prequential Dirichlet-Multinomial composition learning with Fixed-Share
 /// Bayesian switching across tandem slippage repeat periods p = 1..=MAX_REPEAT_PERIOD.

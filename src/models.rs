@@ -1,7 +1,8 @@
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 use crate::alphabet::{GeneticCode, SeqMode, AA_INTRINSIC_PROPS};
-use crate::mdl::{exchangeable_dirichlet_frac_ln_prob, logsumexp_slice};
+use crate::mdl::{exchangeable_dirichlet_frac_ln_prob_precomp, lgamma, logsumexp_slice};
 
 /// Precomputed alignment-free biophysical & genetic-code primitives for the 20 amino acids
 /// (`ACDEFGHIKLMNPQRSTVWY`) and nucleotide column Dirichlet mixture urns.
@@ -9,7 +10,13 @@ struct IntrinsicAaPhysics {
     mut_acc: [[f64; 20]; 20],
     psi: [[f64; 20]; 8],
     col_urns_aa: [[f64; 20]; 9],
+    col_urns_aa_a0: [f64; 9],
+    col_urns_aa_lga0: [f64; 9],
+    col_urns_aa_lga: [[f64; 20]; 9],
     col_urns_dna: [[f64; 4]; 5],
+    col_urns_dna_a0: [f64; 5],
+    col_urns_dna_lga0: [f64; 5],
+    col_urns_dna_lga: [[f64; 4]; 5],
 }
 
 fn compute_mut_acc(gc: &GeneticCode) -> [[f64; 20]; 20] {
@@ -131,11 +138,45 @@ fn aa_physics() -> &'static IntrinsicAaPhysics {
             [3.5, 1.5, 3.5, 1.5],
         ];
 
+        let mut col_urns_aa_a0 = [0.0f64; 9];
+        let mut col_urns_aa_lga0 = [0.0f64; 9];
+        let mut col_urns_aa_lga = [[0.0f64; 20]; 9];
+        for u in 0..9 {
+            let mut a0 = 0.0;
+            for k in 0..20 {
+                let a = col_urns_aa[u][k];
+                a0 += a;
+                col_urns_aa_lga[u][k] = lgamma(a);
+            }
+            col_urns_aa_a0[u] = a0;
+            col_urns_aa_lga0[u] = lgamma(a0);
+        }
+
+        let mut col_urns_dna_a0 = [0.0f64; 5];
+        let mut col_urns_dna_lga0 = [0.0f64; 5];
+        let mut col_urns_dna_lga = [[0.0f64; 4]; 5];
+        for u in 0..5 {
+            let mut a0 = 0.0;
+            for k in 0..4 {
+                let a = col_urns_dna[u][k];
+                a0 += a;
+                col_urns_dna_lga[u][k] = lgamma(a);
+            }
+            col_urns_dna_a0[u] = a0;
+            col_urns_dna_lga0[u] = lgamma(a0);
+        }
+
         IntrinsicAaPhysics {
             mut_acc,
             psi,
             col_urns_aa,
+            col_urns_aa_a0,
+            col_urns_aa_lga0,
+            col_urns_aa_lga,
             col_urns_dna,
+            col_urns_dna_a0,
+            col_urns_dna_lga0,
+            col_urns_dna_lga,
         }
     })
 }
@@ -404,6 +445,27 @@ pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
     build_mechanistic_aa_matrix_for_gc(t_aa, pi_target, None)
 }
 
+/// Cached `build_mechanistic_aa_matrix_for_gc` using `default_background_pi(Protein, gc)`.
+/// Quantizes `t_aa` to `0.005` steps (<=0.0025 drift) so repeated profile-corridor and column-pack
+/// calls across refinement iterations share the 8x(20x20) matrix exponentials.
+pub fn build_mechanistic_aa_matrix_default_pi_cached(t_aa: f64, gc: &GeneticCode) -> [f64; 400] {
+    static CACHE: OnceLock<RwLock<HashMap<(u32, u8), [f64; 400]>>> = OnceLock::new();
+    let t_q = (t_aa.clamp(0.0, 20.0) * 200.0).round() as u32;
+    let key = (t_q, gc.table_id);
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(&mat) = guard.get(&key) {
+            return mat;
+        }
+    }
+    let pi0 = default_background_pi(SeqMode::Protein, gc);
+    let mat = build_mechanistic_aa_matrix_for_gc((t_q as f64) / 200.0, &pi0, Some(gc));
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(key, mat);
+    }
+    mat
+}
+
 /// Build unit-rate reversible 4x4 nucleotide generator Q_NT with transition/transversion ratio 2.0.
 pub fn build_purine_pyrimidine_nt_generator(pi_target: &[f64]) -> [f64; 16] {
     assert_eq!(pi_target.len(), 4);
@@ -468,16 +530,28 @@ pub fn column_niche_mixture_ln_prob(mode: SeqMode, counts: &[f64]) -> f64 {
         SeqMode::Dna | SeqMode::Hybrid => {
             let ln_u = (phys.col_urns_dna.len() as f64).ln();
             let mut terms = [0.0f64; 5];
-            for (u, urn) in phys.col_urns_dna.iter().enumerate() {
-                terms[u] = exchangeable_dirichlet_frac_ln_prob(counts, urn) - ln_u;
+            for u in 0..5 {
+                terms[u] = exchangeable_dirichlet_frac_ln_prob_precomp(
+                    counts,
+                    &phys.col_urns_dna[u],
+                    phys.col_urns_dna_a0[u],
+                    phys.col_urns_dna_lga0[u],
+                    &phys.col_urns_dna_lga[u],
+                ) - ln_u;
             }
             logsumexp_slice(&terms)
         }
         SeqMode::Protein | SeqMode::Codon => {
             let ln_u = (phys.col_urns_aa.len() as f64).ln();
             let mut terms = [0.0f64; 9];
-            for (u, urn) in phys.col_urns_aa.iter().enumerate() {
-                terms[u] = exchangeable_dirichlet_frac_ln_prob(counts, urn) - ln_u;
+            for u in 0..9 {
+                terms[u] = exchangeable_dirichlet_frac_ln_prob_precomp(
+                    counts,
+                    &phys.col_urns_aa[u],
+                    phys.col_urns_aa_a0[u],
+                    phys.col_urns_aa_lga0[u],
+                    &phys.col_urns_aa_lga[u],
+                ) - ln_u;
             }
             logsumexp_slice(&terms)
         }

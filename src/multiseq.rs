@@ -14,7 +14,8 @@ use crate::alphabet::{
 };
 use crate::mdl::{exchangeable_dirichlet_seq_ln_prob, mdl_gain_to_prob};
 use crate::models::{
-    build_mechanistic_aa_matrix_for_gc, column_niche_mixture_ln_prob, default_background_pi,
+    build_mechanistic_aa_matrix_default_pi_cached, column_niche_mixture_ln_prob,
+    default_background_pi,
 };
 use crate::transducer::{
     attempt_frameshift_repair_with_margin, evaluate_pair_homology_prepared,
@@ -765,8 +766,10 @@ fn build_consistent_lookup(
     pair_map: &HashMap<u64, PairHomologyResult>,
     dist_mat: &[f64],
     seq_lens: &[usize],
+    sensitivity: AlignmentSensitivity,
 ) -> ConsistentEdgeLookup {
     let m = comp_indices.len();
+    let relaxed_cons = sensitivity.fine_merge_horizon < 0.45;
     let mut direct_data: HashMap<u64, DirectAdjData> = HashMap::new();
     let mut direct_nbrs: Vec<Vec<usize>> = vec![Vec::new(); m];
 
@@ -815,7 +818,9 @@ fn build_consistent_lookup(
         let gb = comp_indices[b];
         let flip = ga > gb;
 
-        let pi_comp = if m >= 2 && res.mdl_gain_nats > -3.0 {
+        let pi_comp = if relaxed_cons && m >= 2 && res.mdl_gain_nats > -8.0 {
+            mdl_gain_to_prob(res.mdl_gain_nats + 5.0).max(res.homology_posterior)
+        } else if m >= 2 && res.mdl_gain_nats > -3.0 {
             mdl_gain_to_prob(res.mdl_gain_nats + 2.5).max(res.homology_posterior)
         } else {
             res.homology_posterior
@@ -1222,7 +1227,12 @@ fn build_consistent_lookup(
                         for &(w_c, _, _, _, _, reach_ac, reach_bc) in &relay_views {
                             let rac = reach_ac[ia] as f64;
                             let rbc = reach_bc[ib] as f64;
-                            denom_cell += w_c * rac.max(rbc);
+                            let r_eff = if relaxed_cons {
+                                0.20 * rac.max(rbc) + 0.80 * (rac * rbc).sqrt()
+                            } else {
+                                rac.max(rbc)
+                            };
+                            denom_cell += w_c * r_eff;
                         }
                         let p_cons = if denom_cell > 0.0 {
                             (acc_row[ib] / denom_cell).clamp(0.0, 1.0)
@@ -1264,8 +1274,8 @@ fn build_consistent_lookup(
     drop(direct_nbrs);
     drop(pairs_ab);
 
-    // Sparse Round-2 relay pass for mid-sized components (30 < M <= 512)
-    if m > 30 && m <= 512 {
+    // Sparse Round-2 relay pass for mid-sized components (M > 30, or M >= 4 in sensitive modes)
+    if (relaxed_cons && m >= 4 && m <= 512) || (m > 30 && m <= 512) {
         const R2_TOP_K: usize = 10;
         let mut r1_adj: Vec<Vec<(usize, Vec<Vec<(u32, f64)>>, Vec<f64>)>> =
             vec![Vec::new(); m];
@@ -1304,7 +1314,12 @@ fn build_consistent_lookup(
             let mut mp = Vec::new();
             for a in 0..m {
                 for b in (a + 1)..m {
-                    if !meta_map.contains_key(&pair_key(a, b)) {
+                    let k = pair_key(a, b);
+                    let need_r2 = match meta_map.get(&k) {
+                        None => true,
+                        Some(&(rel_r1, _)) => relaxed_cons && rel_r1 < 0.45,
+                    };
+                    if need_r2 {
                         mp.push((a, b));
                     }
                 }
@@ -1429,7 +1444,12 @@ fn build_consistent_lookup(
                             for &(_, w_c, idx_ac, idx_bc) in &r2_relays {
                                 let rac = r1_adj[a][idx_ac].2[ia];
                                 let rbc = r1_adj[b][idx_bc].2[ib];
-                                denom_cell += w_c * rac.max(rbc);
+                                let r_eff = if relaxed_cons {
+                                    0.20 * rac.max(rbc) + 0.80 * (rac * rbc).sqrt()
+                                } else {
+                                    rac.max(rbc)
+                                };
+                                denom_cell += w_c * r_eff;
                             }
                             let p_cons = if denom_cell > 0.0 {
                                 (acc_row[ib] / denom_cell).clamp(0.0, 1.0)
@@ -1456,12 +1476,43 @@ fn build_consistent_lookup(
                 .collect();
 
             for ((a, b), rel, edges) in r2_res {
-                let s: f64 = edges.iter().map(|e| e.2 as f64).sum();
                 let k = pair_key(a, b);
-                meta_map.insert(k, (rel, s));
-                edges_map.insert(k, edges);
-                nbrs[a].push(b);
-                nbrs[b].push(a);
+                if let Some(old_edges) = edges_map.remove(&k) {
+                    // Merge sorted Round-1 and Round-2 edge lists taking elementwise max posterior
+                    let mut merged = Vec::with_capacity(old_edges.len() + edges.len());
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < old_edges.len() && j < edges.len() {
+                        let e1 = old_edges[i];
+                        let e2 = edges[j];
+                        match (e1.0, e1.1).cmp(&(e2.0, e2.1)) {
+                            std::cmp::Ordering::Less => {
+                                merged.push(e1);
+                                i += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                merged.push(e2);
+                                j += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                merged.push((e1.0, e1.1, e1.2.max(e2.2)));
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                    merged.extend_from_slice(&old_edges[i..]);
+                    merged.extend_from_slice(&edges[j..]);
+                    let s: f64 = merged.iter().map(|e| e.2 as f64).sum();
+                    let old_rel = meta_map.get(&k).map(|x| x.0).unwrap_or(0.0);
+                    meta_map.insert(k, (old_rel.max(rel), s));
+                    edges_map.insert(k, merged);
+                } else {
+                    let s: f64 = edges.iter().map(|e| e.2 as f64).sum();
+                    meta_map.insert(k, (rel, s));
+                    edges_map.insert(k, edges);
+                    nbrs[a].push(b);
+                    nbrs[b].push(a);
+                }
             }
         }
     }
@@ -1589,15 +1640,31 @@ fn rescue_profile_corridor_ops(
     let t_slow = (0.38 * t_merge).clamp(0.35, 0.90);
     let t_mod = (0.95 * t_merge).clamp(0.85, 2.10);
 
-    // Precompute 2-rate biophysical substitution ratio matrix R[a][b] = P_mix(b|a) / pi_b
+    // Precompute multi-rate biophysical substitution ratio matrix R[a][b] = P_mix(b|a) / pi_b
+    // (100% first-principles mechanistic CTMC, exact detailed balance R[a][b] == R[b][a], zero empirical tables).
     let pi0 = default_background_pi(SeqMode::Protein, gc);
-    let p_slow = build_mechanistic_aa_matrix_for_gc(t_slow, &pi0, Some(gc));
-    let p_mod = build_mechanistic_aa_matrix_for_gc(t_mod, &pi0, Some(gc));
     let mut r_mat = [[0.0f64; 20]; 20];
-    for a in 0..20 {
-        for b in 0..20 {
-            let p_mix = 0.5 * p_slow[a * 20 + b] + 0.5 * p_mod[a * 20 + b];
-            r_mat[a][b] = p_mix / pi0[b].max(1e-12);
+    if rescue_level >= 2 {
+        let t1 = (0.30 * t_merge).clamp(0.25, 0.70);
+        let t2 = (0.80 * t_merge).clamp(0.65, 1.60);
+        let t3 = (1.60 * t_merge).clamp(1.20, 2.40);
+        let p1 = build_mechanistic_aa_matrix_default_pi_cached(t1, gc);
+        let p2 = build_mechanistic_aa_matrix_default_pi_cached(t2, gc);
+        let p3 = build_mechanistic_aa_matrix_default_pi_cached(t3, gc);
+        for a in 0..20 {
+            for b in 0..20 {
+                let p_mix = 0.35 * p1[a * 20 + b] + 0.45 * p2[a * 20 + b] + 0.20 * p3[a * 20 + b];
+                r_mat[a][b] = p_mix / pi0[b].max(1e-12);
+            }
+        }
+    } else {
+        let p_slow = build_mechanistic_aa_matrix_default_pi_cached(t_slow, gc);
+        let p_mod = build_mechanistic_aa_matrix_default_pi_cached(t_mod, gc);
+        for a in 0..20 {
+            for b in 0..20 {
+                let p_mix = 0.5 * p_slow[a * 20 + b] + 0.5 * p_mod[a * 20 + b];
+                r_mat[a][b] = p_mix / pi0[b].max(1e-12);
+            }
         }
     }
 
@@ -1622,33 +1689,54 @@ fn rescue_profile_corridor_ops(
     let orig_anchor_cnt = anchors.len();
 
     const PSEUDO: f64 = 0.05;
-    const COL_NULL_COST: f64 = 0.18;
-    const GAP_OPEN: f64 = 2.4;
-    const GAP_EXT: f64 = 0.25;
+    let col_null_cost: f64 = if rescue_level >= 2 { 0.08 } else { 0.18 };
+    let gap_open: f64 = if rescue_level >= 2 { 2.2 } else { 2.4 };
+    let gap_ext: f64 = if rescue_level >= 2 { 0.20 } else { 0.25 };
 
     // Two-pass hierarchy:
-    //   pass 0: backbone columns (>= ~33% occupancy on each side), inter-anchor + strict flanks
-    //   pass 1: inter-anchor consolidation for smaller subclades (>= 2 if n>=4 else 1), NO flanks
+    //   pass 0: backbone columns (>= ~25-33% occupancy on each side), inter-anchor + strict flanks
+    //   pass 1: consolidation for smaller subclades (>= 2 if n>=4 else 1)
     for pass in 0..2 {
         let min_occ_l = if pass == 0 {
-            if nl >= 4 { ((nl + 2) / 3).max(2) } else if nl == 3 { 2 } else { 1 }
+            if rescue_level >= 2 {
+                if nl >= 6 { (nl / 4).max(2) } else if nl >= 3 { 2 } else { 1 }
+            } else if nl >= 4 {
+                ((nl + 2) / 3).max(2)
+            } else if nl == 3 {
+                2
+            } else {
+                1
+            }
         } else {
             if nl >= 4 { 2 } else { 1 }
         };
         let min_occ_r = if pass == 0 {
-            if nr >= 4 { ((nr + 2) / 3).max(2) } else if nr == 3 { 2 } else { 1 }
+            if rescue_level >= 2 {
+                if nr >= 6 { (nr / 4).max(2) } else if nr >= 3 { 2 } else { 1 }
+            } else if nr >= 4 {
+                ((nr + 2) / 3).max(2)
+            } else if nr == 3 {
+                2
+            } else {
+                1
+            }
         } else {
             if nr >= 4 { 2 } else { 1 }
         };
-        if pass == 1 && nl <= 4 && nr <= 4 {
-            // Same occupancy floor as pass 0 — nothing new to consolidate
+        if pass == 1 && ((nl <= 2 && nr <= 2) || (rescue_level < 2 && nl <= 4 && nr <= 4)) {
+            // Same occupancy floor as pass 0 on both sides — nothing new to consolidate
             break;
         }
-        let allow_flanks = pass == 0 && !is_singleton_side;
+        let allow_flanks = if rescue_level >= 2 {
+            (pass == 0 && (nl >= 2 && nr >= 2 || nl.max(nr) >= 3))
+                || (pass == 1 && nl >= 4 && nr >= 4 && anchors.len() < 30)
+        } else {
+            pass == 0 && nl >= 2 && nr >= 2
+        };
 
         let mut intervals: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
         if anchors.is_empty() {
-            if allow_flanks && nl >= 2 && nr >= 2 {
+            if allow_flanks && (nl >= 2 && nr >= 2 || (rescue_level >= 2 && nl.max(nr) >= 3)) {
                 intervals.push((0, ml, 0, mr, true));
             }
         } else {
@@ -1688,15 +1776,20 @@ fn rescue_profile_corridor_ops(
             }
 
             // Smoothed profile vectors & corridor-average composition for Yu-Altschul bias correction
-            let mut v_left: Vec<[f64; 20]> = Vec::with_capacity(len_l);
+            let mut f_left: Vec<[f32; 20]> = Vec::with_capacity(len_l);
+            let mut v_left: Vec<[f64; 20]> = Vec::with_capacity(if rescue_level >= 2 { 0 } else { len_l });
+            let mut u_left: Vec<[f32; 20]> = Vec::with_capacity(if rescue_level >= 2 { len_l } else { 0 });
             let mut n_left: Vec<f64> = Vec::with_capacity(len_l);
             let mut fbar_l = [0.0f64; 20];
+            let mut ubar_l = [0.0f64; 20];
             for &p in &l_sub {
                 let (ref cnt, n_eff, _) = l_prof[p];
                 let inv = 1.0 / (n_eff + PSEUDO);
                 let mut f = [0.0f64; 20];
+                let mut f32v = [0.0f32; 20];
                 for a in 0..20 {
                     f[a] = (cnt[a] + PSEUDO * pi0[a]) * inv;
+                    f32v[a] = f[a] as f32;
                     fbar_l[a] += f[a];
                 }
                 let mut v = [0.0f64; 20];
@@ -1707,67 +1800,169 @@ fn rescue_profile_corridor_ops(
                     }
                     v[b] = s;
                 }
-                v_left.push(v);
+                if rescue_level >= 2 {
+                    let mut u = [0.0f32; 20];
+                    for b in 0..20 {
+                        let lv = v[b].max(1e-12).ln();
+                        u[b] = lv as f32;
+                        ubar_l[b] += lv;
+                    }
+                    f_left.push(f32v);
+                    u_left.push(u);
+                } else {
+                    v_left.push(v);
+                }
                 n_left.push(n_eff);
             }
             let inv_ll = 1.0 / (len_l as f64);
             for a in 0..20 {
                 fbar_l[a] *= inv_ll;
+                ubar_l[a] *= inv_ll;
             }
 
-            let mut f_right: Vec<[f64; 20]> = Vec::with_capacity(len_r);
+            let mut f_right: Vec<[f64; 20]> = Vec::with_capacity(if rescue_level >= 2 { 0 } else { len_r });
+            let mut f_right_f32: Vec<[f32; 20]> = Vec::with_capacity(if rescue_level >= 2 { len_r } else { 0 });
+            let mut u_right: Vec<[f32; 20]> = Vec::with_capacity(if rescue_level >= 2 { len_r } else { 0 });
             let mut n_right: Vec<f64> = Vec::with_capacity(len_r);
             let mut fbar_r = [0.0f64; 20];
+            let mut ubar_r = [0.0f64; 20];
             for &q in &r_sub {
                 let (ref cnt, n_eff, _) = r_prof[q];
                 let inv = 1.0 / (n_eff + PSEUDO);
                 let mut f = [0.0f64; 20];
+                let mut f32v = [0.0f32; 20];
                 for b in 0..20 {
                     f[b] = (cnt[b] + PSEUDO * pi0[b]) * inv;
+                    f32v[b] = f[b] as f32;
                     fbar_r[b] += f[b];
                 }
-                f_right.push(f);
+                if rescue_level >= 2 {
+                    let mut u = [0.0f32; 20];
+                    for a in 0..20 {
+                        let mut s = 0.0;
+                        for b in 0..20 {
+                            s += f[b] * r_mat[a][b];
+                        }
+                        let lv = s.max(1e-12).ln();
+                        u[a] = lv as f32;
+                        ubar_r[a] += lv;
+                    }
+                    f_right_f32.push(f32v);
+                    u_right.push(u);
+                } else {
+                    f_right.push(f);
+                }
                 n_right.push(n_eff);
             }
             let inv_lr = 1.0 / (len_r as f64);
             for b in 0..20 {
                 fbar_r[b] *= inv_lr;
+                ubar_r[b] *= inv_lr;
             }
 
-            let mut comp_lr = 0.0f64;
-            for a in 0..20 {
-                let fa = fbar_l[a];
-                if fa > 0.0 {
-                    for b in 0..20 {
-                        comp_lr += fa * fbar_r[b] * r_mat[a][b];
+            // Local ±6-column Shannon entropy guard (rescue_level >= 2):
+            // rejects low-complexity / repetitive IDR bubbles (e.g. poly-Q, DE-rich, GPK-rich)
+            let mut low_comp_l: Vec<bool> = Vec::new();
+            let mut low_comp_r: Vec<bool> = Vec::new();
+            if rescue_level >= 2 && len_l >= 10 && len_r >= 10 {
+                let compute_low_comp = |f_vec: &[[f32; 20]]| -> Vec<bool> {
+                    let n_c = f_vec.len();
+                    let mut pref = vec![[0.0f64; 20]; n_c + 1];
+                    for i in 0..n_c {
+                        for a in 0..20 {
+                            pref[i + 1][a] = pref[i][a] + (f_vec[i][a] as f64);
+                        }
+                    }
+                    let mut out = vec![false; n_c];
+                    for i in 0..n_c {
+                        let lo = i.saturating_sub(6);
+                        let hi = (i + 7).min(n_c);
+                        let inv_w = 1.0 / ((hi - lo) as f64);
+                        let mut h = 0.0f64;
+                        for a in 0..20 {
+                            let p = (pref[hi][a] - pref[lo][a]) * inv_w;
+                            if p > 1e-12 {
+                                h -= p * p.log2();
+                            }
+                        }
+                        out[i] = h < 2.05;
+                    }
+                    out
+                };
+                low_comp_l = compute_low_comp(&f_left);
+                low_comp_r = compute_low_comp(&f_right_f32);
+            }
+
+            let b_comp = if rescue_level >= 2 {
+                let min_len = len_l.min(len_r);
+                let comp_weight = if min_len <= 4 {
+                    0.0
+                } else if min_len >= 12 {
+                    1.0
+                } else {
+                    ((min_len - 4) as f64) / 8.0
+                };
+                let mut e_shuf = 0.0f64;
+                let mut e_pi0 = 0.0f64;
+                for a in 0..20 {
+                    e_shuf += 0.5 * (fbar_r[a] * ubar_l[a] + fbar_l[a] * ubar_r[a]);
+                    e_pi0 += 0.5 * (pi0[a] * ubar_l[a] + pi0[a] * ubar_r[a]);
+                }
+                comp_weight * (e_shuf - e_pi0).max(0.0)
+            } else {
+                let mut comp_lr = 0.0f64;
+                for a in 0..20 {
+                    let fa = fbar_l[a];
+                    if fa > 0.0 {
+                        for b in 0..20 {
+                            comp_lr += fa * fbar_r[b] * r_mat[a][b];
+                        }
                     }
                 }
-            }
-            let comp_weight = if len_l.min(len_r) >= 6 {
-                1.0
-            } else {
-                ((len_l.min(len_r) as f64) / 6.0).clamp(0.0, 1.0)
+                let comp_weight = if len_l.min(len_r) >= 6 {
+                    1.0
+                } else {
+                    ((len_l.min(len_r) as f64) / 6.0).clamp(0.0, 1.0)
+                };
+                comp_weight * comp_lr.max(1.0).ln()
             };
-            let b_comp = comp_weight * comp_lr.max(1.0).ln();
 
+            let b_comp_f32 = b_comp as f32;
             let score_pair_corr = |i: usize, j: usize| -> f64 {
-                let vl = &v_left[i];
-                let fr = &f_right[j];
-                let mut lr = 0.0f64;
-                for b in 0..20 {
-                    lr += vl[b] * fr[b];
+                if rescue_level >= 2 {
+                    if !low_comp_l.is_empty() && (low_comp_l[i] || low_comp_r[j]) {
+                        return -1.5;
+                    }
+                    let ul = &u_left[i];
+                    let fr = &f_right_f32[j];
+                    let fl = &f_left[i];
+                    let ur = &u_right[j];
+                    let mut s0 = 0.0f32;
+                    let mut s1 = 0.0f32;
+                    for k in 0..20 {
+                        s0 = fr[k].mul_add(ul[k], s0);
+                        s1 = fl[k].mul_add(ur[k], s1);
+                    }
+                    (0.5f32 * (s0 + s1) - b_comp_f32) as f64
+                } else {
+                    let vl = &v_left[i];
+                    let fr = &f_right[j];
+                    let mut lr = 0.0f64;
+                    for b in 0..20 {
+                        lr += vl[b] * fr[b];
+                    }
+                    lr.max(1e-12).ln() - b_comp
                 }
-                lr.max(1e-12).ln() - b_comp
             };
 
             // Case 1: Tight, already-anchored structural bridge (bounded on BOTH sides)
             let max_bridge_len = if rescue_level >= 2 {
-                if pass == 0 { 55 } else { 25 }
+                if pass == 0 { 120 } else { 45 }
             } else {
                 if pass == 0 { 35 } else { 20 }
             };
             let max_len_diff = if rescue_level >= 2 {
-                6 + len_l.min(len_r) / 2
+                8 + len_l.min(len_r) / 2
             } else {
                 4 + len_l.min(len_r) / 3
             };
@@ -1778,7 +1973,10 @@ fn rescue_profile_corridor_ops(
             {
                 if len_l == 1 && len_r == 1 {
                     let s0 = score_pair_corr(0, 0);
-                    let thresh = if is_singleton_side || pass == 1 {
+                    let sing_vs_core = rescue_level >= 2 && is_singleton_side && nl.max(nr) >= 3;
+                    let thresh = if pass == 1 && !sing_vs_core {
+                        if rescue_level >= 2 { 0.0 } else { 0.25 }
+                    } else if is_singleton_side && !sing_vs_core {
                         if rescue_level >= 2 { 0.0 } else { 0.25 }
                     } else {
                         if rescue_level >= 2 { -0.45 } else { -0.20 }
@@ -1797,18 +1995,22 @@ fn rescue_profile_corridor_ops(
                 let mut bt = vec![0u8; (len_l + 1) * w * 3];
                 dp[G_M] = 0.0;
                 for i in 1..=len_l {
-                    dp[(i * w) * 3 + G_L] = -(GAP_OPEN + ((i - 1) as f64) * GAP_EXT);
+                    dp[(i * w) * 3 + G_L] = -(gap_open + ((i - 1) as f64) * gap_ext);
                     bt[(i * w) * 3 + G_L] = (2 << 2) | (if i == 1 { G_M } else { G_L } as u8);
                 }
                 for j in 1..=len_r {
-                    dp[j * 3 + G_R] = -(GAP_OPEN + ((j - 1) as f64) * GAP_EXT);
+                    dp[j * 3 + G_R] = -(gap_open + ((j - 1) as f64) * gap_ext);
                     bt[j * 3 + G_R] = (3 << 2) | (if j == 1 { G_M } else { G_R } as u8);
                 }
                 for i in 1..=len_l {
                     for j in 1..=len_r {
                         let s_c = score_pair_corr(i - 1, j - 1);
                         let n_min = n_left[i - 1].min(n_right[j - 1]).max(0.0);
-                        let eff = 1.0 + 0.40 * (n_min / (n_min + 2.0));
+                        let eff = if rescue_level >= 2 {
+                            1.0 + 1.10 * (n_min / (n_min + 2.5))
+                        } else {
+                            1.0 + 0.40 * (n_min / (n_min + 2.0))
+                        };
                         let m_gain = eff * s_c;
 
                         let mut best_m = f64::NEG_INFINITY;
@@ -1823,8 +2025,8 @@ fn rescue_profile_corridor_ops(
                         dp[(i * w + j) * 3 + G_M] = best_m;
                         bt[(i * w + j) * 3 + G_M] = (1 << 2) | best_pm;
 
-                        let v_ml = dp[((i - 1) * w + j) * 3 + G_M] - GAP_OPEN;
-                        let v_ll = dp[((i - 1) * w + j) * 3 + G_L] - GAP_EXT;
+                        let v_ml = dp[((i - 1) * w + j) * 3 + G_M] - gap_open;
+                        let v_ll = dp[((i - 1) * w + j) * 3 + G_L] - gap_ext;
                         if v_ml >= v_ll {
                             dp[(i * w + j) * 3 + G_L] = v_ml;
                             bt[(i * w + j) * 3 + G_L] = (2 << 2) | (G_M as u8);
@@ -1833,8 +2035,8 @@ fn rescue_profile_corridor_ops(
                             bt[(i * w + j) * 3 + G_L] = (2 << 2) | (G_L as u8);
                         }
 
-                        let v_mr = dp[(i * w + (j - 1)) * 3 + G_M] - GAP_OPEN;
-                        let v_rr = dp[(i * w + (j - 1)) * 3 + G_R] - GAP_EXT;
+                        let v_mr = dp[(i * w + (j - 1)) * 3 + G_M] - gap_open;
+                        let v_rr = dp[(i * w + (j - 1)) * 3 + G_R] - gap_ext;
                         if v_mr >= v_rr {
                             dp[(i * w + j) * 3 + G_R] = v_mr;
                             bt[(i * w + j) * 3 + G_R] = (3 << 2) | (G_M as u8);
@@ -1853,16 +2055,17 @@ fn rescue_profile_corridor_ops(
                         best_s = s;
                     }
                 }
+                let sing_vs_core = rescue_level >= 2 && is_singleton_side && nl.max(nr) >= 3;
                 let base_th = if rescue_level >= 2 {
-                    if is_singleton_side || pass == 1 { 1.6 } else { 1.0 }
+                    if (is_singleton_side && !sing_vs_core) || pass == 1 { 1.4 } else { 0.8 }
                 } else {
-                    if is_singleton_side || pass == 1 { 2.2 } else { 1.4 }
+                    if (is_singleton_side && !sing_vs_core) || pass == 1 { 2.2 } else { 1.4 }
                 };
                 let bridge_thresh = base_th + 0.65 * ((1 + len_l.abs_diff(len_r)) as f64).ln();
                 let min_mean_col = if rescue_level >= 2 {
-                    if is_singleton_side || pass == 1 { 0.08 } else { 0.04 }
+                    if (is_singleton_side && !sing_vs_core) || pass == 1 { 0.05 } else { 0.02 }
                 } else {
-                    if is_singleton_side || pass == 1 { 0.18 } else { 0.10 }
+                    if (is_singleton_side && !sing_vs_core) || pass == 1 { 0.18 } else { 0.10 }
                 };
                 if best_v > bridge_thresh {
                     let mut ci = len_l;
@@ -1894,24 +2097,32 @@ fn rescue_profile_corridor_ops(
             }
 
             // Case 2: Wide inter-anchor corridor or N/C flank — exact Kraft-tight 4-state local DP
-            let min_block_len = if is_flank { 7 } else { 5 };
+            let min_block_len = if is_flank {
+                if rescue_level >= 2 { 6 } else { 7 }
+            } else if rescue_level >= 2 {
+                4
+            } else {
+                5
+            };
             if len_l < min_block_len || len_r < min_block_len {
                 continue;
             }
 
             let mut tau_seg = if rescue_level >= 2 {
-                (0.85 * (((1 + len_l) as f64).ln() + ((1 + len_r) as f64).ln()) + 2.5).max(7.2)
+                (0.55 * (((1 + len_l) as f64).ln() + ((1 + len_r) as f64).ln()) + 3.2).max(6.2)
             } else {
                 ((((1 + len_l) as f64).ln() + ((1 + len_r) as f64).ln()) + 3.0).max(8.5)
             };
             if is_flank {
-                tau_seg += 2.0;
+                tau_seg += if rescue_level >= 2 { 1.2 } else { 2.0 };
             }
             if anchors.is_empty() {
-                tau_seg += 3.5;
+                tau_seg += if rescue_level >= 2 { 1.0 } else { 3.5 };
             }
-            if is_singleton_side || pass == 1 {
-                tau_seg += 1.5;
+            if (is_singleton_side && (rescue_level < 2 || nl.max(nr) < 3)) || pass == 1 {
+                tau_seg += if rescue_level >= 2 { 1.0 } else { 1.5 };
+            } else if is_singleton_side {
+                tau_seg += 0.4;
             }
 
             const NS: usize = 4;
@@ -1920,12 +2131,13 @@ fn rescue_profile_corridor_ops(
             const S_L: usize = 2;
             const S_R: usize = 3;
 
-            let use_band = len_l * len_r > 600_000;
-            let band_hw: usize = 250;
+            let use_band = len_l * len_r > if rescue_level >= 2 { 2_500_000 } else { 600_000 };
+            let band_hw: usize = if rescue_level >= 2 { 350 } else { 250 };
             let w = len_r + 1;
+            let bt_w = if use_band { 2 * band_hw + 1 } else { w };
             let mut dp_prev = vec![f64::NEG_INFINITY; w * NS];
             let mut dp_cur = vec![f64::NEG_INFINITY; w * NS];
-            let mut bt = vec![0u8; (len_l + 1) * w * NS];
+            let mut bt = vec![0u8; (len_l + 1) * bt_w * NS];
 
             #[inline(always)]
             fn relax4(
@@ -1956,16 +2168,16 @@ fn rescue_profile_corridor_ops(
                     if i == 0 && j == 0 {
                         continue;
                     }
-                    let b_base = (i * w + j) * NS;
+                    let b_base = (i * bt_w + (j - j_lo)) * NS;
                     if i >= 1 {
                         let prev_base = j * NS;
                         let v_ff = dp_prev[prev_base + S_FREE];
                         relax4(&mut dp_cur, &mut bt, j * NS + S_FREE, b_base + S_FREE, v_ff, 2, S_FREE);
                         let v_mf = dp_prev[prev_base + S_M];
                         relax4(&mut dp_cur, &mut bt, j * NS + S_FREE, b_base + S_FREE, v_mf, 2, S_M);
-                        let v_ml = dp_prev[prev_base + S_M] - GAP_OPEN;
+                        let v_ml = dp_prev[prev_base + S_M] - gap_open;
                         relax4(&mut dp_cur, &mut bt, j * NS + S_L, b_base + S_L, v_ml, 2, S_M);
-                        let v_ll = dp_prev[prev_base + S_L] - GAP_EXT;
+                        let v_ll = dp_prev[prev_base + S_L] - gap_ext;
                         relax4(&mut dp_cur, &mut bt, j * NS + S_L, b_base + S_L, v_ll, 2, S_L);
                     }
                     if j >= 1 && j > j_lo {
@@ -1974,17 +2186,21 @@ fn rescue_profile_corridor_ops(
                         relax4(&mut dp_cur, &mut bt, j * NS + S_FREE, b_base + S_FREE, v_ff, 3, S_FREE);
                         let v_mf = dp_cur[left_base + S_M];
                         relax4(&mut dp_cur, &mut bt, j * NS + S_FREE, b_base + S_FREE, v_mf, 3, S_M);
-                        let v_mr = dp_cur[left_base + S_M] - GAP_OPEN;
+                        let v_mr = dp_cur[left_base + S_M] - gap_open;
                         relax4(&mut dp_cur, &mut bt, j * NS + S_R, b_base + S_R, v_mr, 3, S_M);
-                        let v_rr = dp_cur[left_base + S_R] - GAP_EXT;
+                        let v_rr = dp_cur[left_base + S_R] - gap_ext;
                         relax4(&mut dp_cur, &mut bt, j * NS + S_R, b_base + S_R, v_rr, 3, S_R);
                     }
                     if i >= 1 && j >= 1 {
                         let diag_base = (j - 1) * NS;
                         let s_c = score_pair_corr(i - 1, j - 1);
                         let n_min = n_left[i - 1].min(n_right[j - 1]).max(0.0);
-                        let eff = 1.0 + 0.40 * (n_min / (n_min + 2.0));
-                        let col_gain = eff * s_c - COL_NULL_COST;
+                        let eff = if rescue_level >= 2 {
+                            1.0 + 1.10 * (n_min / (n_min + 2.5))
+                        } else {
+                            1.0 + 0.40 * (n_min / (n_min + 2.0))
+                        };
+                        let col_gain = eff * s_c - col_null_cost;
 
                         let v_fm = dp_prev[diag_base + S_FREE] + col_gain - tau_seg;
                         relax4(&mut dp_cur, &mut bt, j * NS + S_M, b_base + S_M, v_fm, 1, S_FREE);
@@ -2008,7 +2224,12 @@ fn rescue_profile_corridor_ops(
             let mut local_matches: Vec<(usize, usize)> = Vec::new();
             let mut cur_block: Vec<(usize, usize)> = Vec::new();
             while ci > 0 || cj > 0 {
-                let packed = bt[(ci * w + cj) * NS + cs];
+                let ci_j_lo = if use_band && len_l > 0 {
+                    ((ci * len_r) / len_l).saturating_sub(band_hw)
+                } else {
+                    0
+                };
+                let packed = bt[(ci * bt_w + (cj - ci_j_lo)) * NS + cs];
                 let op = packed >> 2;
                 let ps = (packed & 3) as usize;
                 match op {
@@ -2095,6 +2316,263 @@ fn rescue_profile_corridor_ops(
     new_ops
 }
 
+/// Deterministic post-refinement split-column fusion pass for divergent protein alignments.
+///
+/// Fuses nearby taxon-disjoint columns `(i, j)` (where every intervening column `k in i+1..j`
+/// is also disjoint from `cols[i]`, guaranteeing 100% strict residue-order preservation for
+/// every taxon) when they share either cross-column consistency support or strong
+/// composition-corrected biophysical conservation inside a high-complexity (`H_win >= 2.1 bits`)
+/// globular window. Directly recovers exact full-occupancy columns split by a single divergent
+/// outgroup or asymmetric gap placement.
+fn pack_adjacent_disjoint_cols(
+    mut cols: Vec<Vec<(usize, usize)>>,
+    lookup: &ConsistentEdgeLookup,
+    comp_seqs: &[EncodedSeq],
+    gc: &GeneticCode,
+    dist_mat: &[f64],
+    taxon_nu: &[f64],
+    m_comp: usize,
+    sensitivity: AlignmentSensitivity,
+) -> Vec<Vec<(usize, usize)>> {
+    if m_comp < 3 || cols.len() < 2 || sensitivity.profile_rescue_level < 2 {
+        return cols;
+    }
+    let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
+    if mode != SeqMode::Protein {
+        return cols;
+    }
+
+    // High-identity guard (protects vertebrate alternative exons such as TGFB2)
+    let mut all_d: Vec<f64> = Vec::with_capacity(m_comp * (m_comp - 1) / 2);
+    for a in 0..m_comp {
+        for b in (a + 1)..m_comp {
+            let d = dist_mat[a * m_comp + b];
+            if d.is_finite() && d > 0.0 {
+                all_d.push(d);
+            }
+        }
+    }
+    if all_d.is_empty() {
+        return cols;
+    }
+    all_d.sort_unstable_by(|a, b| a.total_cmp(b));
+    if all_d[(3 * all_d.len()) / 4] < 0.50 {
+        return cols;
+    }
+    let t_merge = all_d[all_d.len() / 2].clamp(0.50, 2.40);
+    let t_slow = (0.38 * t_merge).clamp(0.35, 0.90);
+    let t_mod = (0.95 * t_merge).clamp(0.85, 2.10);
+
+    let pi0 = default_background_pi(SeqMode::Protein, gc);
+    let p_slow = build_mechanistic_aa_matrix_default_pi_cached(t_slow, gc);
+    let p_mod = build_mechanistic_aa_matrix_default_pi_cached(t_mod, gc);
+    let mut r_mat = [[0.0f64; 20]; 20];
+    for a in 0..20 {
+        for b in 0..20 {
+            let p_mix = 0.5 * p_slow[a * 20 + b] + 0.5 * p_mod[a * 20 + b];
+            r_mat[a][b] = p_mix / pi0[b].max(1e-12);
+        }
+    }
+
+    const PSEUDO: f64 = 0.05;
+    let cons_thresh = (sensitivity.fine_merge_horizon * 0.65).max(0.08);
+    let bio_thresh = if sensitivity.profile_rescue_level >= 2 {
+        0.95
+    } else {
+        1.55
+    };
+    let max_hop: usize = if sensitivity.profile_rescue_level >= 2 { 4 } else { 2 };
+
+    // Precompute pair lookup helper: check consistent edge posterior between (ta, ia) and (tb, ib)
+    let edge_post = |ta: usize, ia: usize, tb: usize, ib: usize| -> f64 {
+        let (a, pa, b, pb) = if ta < tb {
+            (ta, ia as u32, tb, ib as u32)
+        } else {
+            (tb, ib as u32, ta, ia as u32)
+        };
+        let edges = lookup.pair_edges_lt(a, b);
+        if edges.is_empty() {
+            return 0.0;
+        }
+        if let Ok(idx) = edges.binary_search_by_key(&(pa, pb), |&(x, y, _)| (x, y)) {
+            edges[idx].2 as f64
+        } else {
+            0.0
+        }
+    };
+
+    let mut tax_mark = vec![0usize; m_comp];
+    let mut stamp = 0usize;
+
+    for _round in 0..2 {
+        let n_cols = cols.len();
+        if n_cols < 2 {
+            break;
+        }
+        // Precompute per-column weighted AA counts and total weight
+        let mut col_cnt: Vec<[f64; 20]> = Vec::with_capacity(n_cols);
+        let mut col_neff: Vec<f64> = Vec::with_capacity(n_cols);
+        for col in &cols {
+            let mut cnt = [0.0f64; 20];
+            let mut neff = 0.0f64;
+            for &(t, pos) in col {
+                let sym = comp_seqs[t].sym_proj[pos] as usize;
+                if sym < 20 {
+                    let w = taxon_nu[t];
+                    cnt[sym] += w;
+                    neff += w;
+                }
+            }
+            col_cnt.push(cnt);
+            col_neff.push(neff);
+        }
+
+        let mut merged_any = false;
+        let mut alive = vec![true; n_cols];
+        for i in 0..n_cols {
+            if !alive[i] || cols[i].is_empty() {
+                continue;
+            }
+            stamp += 1;
+            for &(t, _) in &cols[i] {
+                tax_mark[t] = stamp;
+            }
+            let occ_i = cols[i].len();
+            let mut best_j: Option<usize> = None;
+            let mut best_sc = f64::NEG_INFINITY;
+            let mut hops = 0usize;
+
+            let mut j = i + 1;
+            while j < n_cols && hops < max_hop {
+                if !alive[j] || cols[j].is_empty() {
+                    j += 1;
+                    continue;
+                }
+                // If cols[j] overlaps cols[i], cols[i] cannot slide past j at all!
+                let overlaps = cols[j].iter().any(|&(t, _)| tax_mark[t] == stamp);
+                if overlaps {
+                    break;
+                }
+                hops += 1;
+                let occ_j = cols[j].len();
+                if occ_i.max(occ_j) < 2 {
+                    j += 1;
+                    continue;
+                }
+
+                // 1. Check direct/consistent pairwise edge support between cols[i] and cols[j]
+                let mut w_sum = 0.0f64;
+                let mut wp_sum = 0.0f64;
+                for &(ta, ia) in &cols[i] {
+                    for &(tb, ib) in &cols[j] {
+                        let d = dist_mat[ta * m_comp + tb];
+                        let w = taxon_nu[ta]
+                            * taxon_nu[tb]
+                            * lookup.pair_rel(ta, tb)
+                            * (-0.35 * d).exp();
+                        if w >= 1e-4 {
+                            w_sum += w;
+                            let p = edge_post(ta, ia, tb, ib);
+                            if p > 0.0 {
+                                wp_sum += w * p;
+                            }
+                        }
+                    }
+                }
+                let s_cons = if w_sum > 0.0 { wp_sum / w_sum } else { 0.0 };
+
+                // 2. Check biophysical profile-profile score with local window entropy & b_comp guard
+                let mut s_bio = f64::NEG_INFINITY;
+                let ni = col_neff[i];
+                let nj = col_neff[j];
+                if ni > 0.0 && nj > 0.0 && (occ_i + occ_j >= 4 || s_cons >= cons_thresh) {
+                    // Local ±8 alive-column window composition & Shannon entropy (rejects low-complexity IDRs)
+                    let mut win_cnt = [0.0f64; 20];
+                    let mut win_tot = 0.0f64;
+                    let w_lo = i.saturating_sub(10);
+                    let w_hi = (j + 11).min(n_cols);
+                    for c in w_lo..w_hi {
+                        if alive[c] && col_neff[c] > 0.0 {
+                            for a in 0..20 {
+                                win_cnt[a] += col_cnt[c][a];
+                            }
+                            win_tot += col_neff[c];
+                        }
+                    }
+                    let mut h_win = 0.0f64;
+                    let mut b_comp = 0.0f64;
+                    if win_tot > 0.0 {
+                        let mut fbar = [0.0f64; 20];
+                        for a in 0..20 {
+                            let p = win_cnt[a] / win_tot;
+                            fbar[a] = p;
+                            if p > 1e-12 {
+                                h_win -= p * p.log2();
+                            }
+                        }
+                        let mut comp_lr = 0.0f64;
+                        for a in 0..20 {
+                            if fbar[a] > 0.0 {
+                                for b in 0..20 {
+                                    comp_lr += fbar[a] * fbar[b] * r_mat[a][b];
+                                }
+                            }
+                        }
+                        b_comp = comp_lr.max(1.0).ln();
+                    }
+
+                    if h_win >= 2.1 {
+                        let inv_i = 1.0 / (ni + PSEUDO);
+                        let inv_j = 1.0 / (nj + PSEUDO);
+                        let mut lr = 0.0f64;
+                        for a in 0..20 {
+                            let fa = (col_cnt[i][a] + PSEUDO * pi0[a]) * inv_i;
+                            let mut s = 0.0;
+                            for b in 0..20 {
+                                let fb = (col_cnt[j][b] + PSEUDO * pi0[b]) * inv_j;
+                                s += r_mat[a][b] * fb;
+                            }
+                            lr += fa * s;
+                        }
+                        s_bio = lr.max(1e-12).ln() - b_comp;
+                    }
+                }
+
+                let ok_cons = s_cons >= cons_thresh && s_bio > -0.80;
+                let ok_bio = occ_i + occ_j >= 4
+                    && s_bio >= bio_thresh
+                    && (hops <= 2 || occ_i.max(occ_j) * 2 >= m_comp);
+                if ok_cons || ok_bio {
+                    let combined = if ok_cons { 2.0 * s_cons + 0.3 * s_bio.max(0.0) } else { s_bio };
+                    if combined > best_sc {
+                        best_sc = combined;
+                        best_j = Some(j);
+                    }
+                }
+                j += 1;
+            }
+
+            if let Some(tj) = best_j {
+                let moved = std::mem::take(&mut cols[i]);
+                cols[tj].extend(moved);
+                cols[tj].sort_unstable_by_key(|&(t, _)| t);
+                for a in 0..20 {
+                    col_cnt[tj][a] += col_cnt[i][a];
+                }
+                col_neff[tj] += col_neff[i];
+                alive[i] = false;
+                merged_any = true;
+            }
+        }
+        if !merged_any {
+            break;
+        }
+        cols.retain(|c| !c.is_empty());
+    }
+
+    cols
+}
+
 /// Align two `SubtreeProfile`s via the 5-State Affine Homology-Horizon Automaton using
 /// fixed taxon weights `taxon_nu` and symmetric relative-affinity partner selection.
 fn align_subprofiles_5state(
@@ -2112,54 +2590,78 @@ fn align_subprofiles_5state(
     let mr = right.cols.len();
     let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
     let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
-
-    let l_prof: Vec<(Vec<f64>, f64, f64)> = left
-        .cols
-        .iter()
-        .map(|c| build_col_profile(c, mode, comp_seqs, gc, taxon_nu, k_dim))
-        .collect();
-    let r_prof: Vec<(Vec<f64>, f64, f64)> = right
-        .cols
-        .iter()
-        .map(|c| build_col_profile(c, mode, comp_seqs, gc, taxon_nu, k_dim))
-        .collect();
-
-    // Compute sparse phylogenetic pair weights (redundancy-normalized across left x right)
     let nl = left.taxa.len();
     let nr = right.taxa.len();
+    let want_wsp = mode == SeqMode::Protein
+        && sensitivity.profile_rescue_level >= 2
+        && sensitivity.fine_merge_horizon <= 0.25
+        && m_comp >= 3
+        && ml > 0
+        && mr > 0;
+
+    let l_prof: Vec<(Vec<f64>, f64, f64)> = if want_wsp {
+        Vec::new()
+    } else {
+        left.cols
+            .iter()
+            .map(|c| build_col_profile(c, mode, comp_seqs, gc, taxon_nu, k_dim))
+            .collect()
+    };
+    let r_prof: Vec<(Vec<f64>, f64, f64)> = if want_wsp {
+        Vec::new()
+    } else {
+        right
+            .cols
+            .iter()
+            .map(|c| build_col_profile(c, mode, comp_seqs, gc, taxon_nu, k_dim))
+            .collect()
+    };
+
+    // Compute sparse phylogenetic pair weights (redundancy-normalized across left x right)
     let mut right_slot = vec![usize::MAX; m_comp];
     for (ri, &tb) in right.taxa.iter().enumerate() {
         right_slot[tb] = ri;
     }
 
-    let mut raw_l_nbrs: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nl];
-    let mut best_l = vec![0.0f64; nl];
-    let mut best_r = vec![0.0f64; nr];
-    let mut raw_r_nbrs: Vec<Vec<(usize, f64)>> = if nl + nr > 8 && nl * nr > 32 {
+    let mut raw_l_nbrs: Vec<Vec<(usize, f64)>> = if want_wsp {
+        Vec::new()
+    } else {
+        vec![Vec::new(); nl]
+    };
+    let mut best_l = if want_wsp { Vec::new() } else { vec![0.0f64; nl] };
+    let mut best_r = if want_wsp { Vec::new() } else { vec![0.0f64; nr] };
+    let mut raw_r_nbrs: Vec<Vec<(usize, f64)>> = if !want_wsp && nl + nr > 8 && nl * nr > 32 {
         vec![Vec::new(); nr]
     } else {
         Vec::new()
     };
 
-    for (li, &ta) in left.taxa.iter().enumerate() {
-        for &tb in &lookup.nbrs[ta] {
-            let ri = right_slot[tb];
-            if ri != usize::MAX {
-                let d = dist_mat[ta * m_comp + tb];
-                let w = taxon_nu[ta]
-                    * taxon_nu[tb]
-                    * lookup.pair_rel(ta, tb)
-                    * (-0.45 * d).exp();
-                if w >= 1e-4 {
-                    raw_l_nbrs[li].push((ri, w));
-                    if w > best_l[li] {
-                        best_l[li] = w;
-                    }
-                    if w > best_r[ri] {
-                        best_r[ri] = w;
-                    }
-                    if !raw_r_nbrs.is_empty() {
-                        raw_r_nbrs[ri].push((li, w));
+    let d_decay = if sensitivity.fine_merge_horizon < 0.45 {
+        -0.35
+    } else {
+        -0.45
+    };
+    if !want_wsp {
+        for (li, &ta) in left.taxa.iter().enumerate() {
+            for &tb in &lookup.nbrs[ta] {
+                let ri = right_slot[tb];
+                if ri != usize::MAX {
+                    let d = dist_mat[ta * m_comp + tb];
+                    let w = taxon_nu[ta]
+                        * taxon_nu[tb]
+                        * lookup.pair_rel(ta, tb)
+                        * (d_decay * d).exp();
+                    if w >= 1e-4 {
+                        raw_l_nbrs[li].push((ri, w));
+                        if w > best_l[li] {
+                            best_l[li] = w;
+                        }
+                        if w > best_r[ri] {
+                            best_r[ri] = w;
+                        }
+                        if !raw_r_nbrs.is_empty() {
+                            raw_r_nbrs[ri].push((li, w));
+                        }
                     }
                 }
             }
@@ -2169,7 +2671,9 @@ fn align_subprofiles_5state(
     // Balanced-union vs unbalanced-cap partner filtering for large splits:
     // preserves full cross-subfamily bridges on balanced BB30-scale splits while
     // preventing 20 redundant sisters from diluting 1-taxon / small-clade LOO merges.
-    let kept_l_pairs: Vec<Vec<(usize, f64)>> = if nl + nr > 8 && nl * nr > 32 {
+    let kept_l_pairs: Vec<Vec<(usize, f64)>> = if want_wsp {
+        Vec::new()
+    } else if nl + nr > 8 && nl * nr > 32 {
         const TOP_K_PARTNERS: usize = 10;
         let mut keep_l_set: HashSet<u64> = HashSet::new();
         let mut keep_r_set: HashSet<u64> = HashSet::new();
@@ -2277,44 +2781,58 @@ fn align_subprofiles_5state(
     let mut right_stamp = vec![0usize; m_comp];
     let mut cur_stamp = 0usize;
 
-    let l_bub: Vec<f64> = left
-        .cols
-        .iter()
-        .map(|col| {
-            if col.is_empty() {
-                0.0
-            } else {
-                col.iter()
-                    .map(|&(ta, ia)| lookup.bubble_x_by_seq[ta][ia])
-                    .sum::<f64>()
-                    / (col.len() as f64)
-            }
-        })
-        .collect();
-    let r_bub: Vec<f64> = right
-        .cols
-        .iter()
-        .map(|col| {
-            if col.is_empty() {
-                0.0
-            } else {
-                col.iter()
-                    .map(|&(tb, ib)| lookup.bubble_x_by_seq[tb][ib])
-                    .sum::<f64>()
-                    / (col.len() as f64)
-            }
-        })
-        .collect();
-    let l_is_anc: Vec<bool> = left
-        .cols
-        .iter()
-        .map(|col| 2 * col.len() >= left.taxa.len())
-        .collect();
-    let r_is_anc: Vec<bool> = right
-        .cols
-        .iter()
-        .map(|col| 2 * col.len() >= right.taxa.len())
-        .collect();
+    let l_bub: Vec<f64> = if want_wsp {
+        Vec::new()
+    } else {
+        left.cols
+            .iter()
+            .map(|col| {
+                if col.is_empty() {
+                    0.0
+                } else {
+                    col.iter()
+                        .map(|&(ta, ia)| lookup.bubble_x_by_seq[ta][ia])
+                        .sum::<f64>()
+                        / (col.len() as f64)
+                }
+            })
+            .collect()
+    };
+    let r_bub: Vec<f64> = if want_wsp {
+        Vec::new()
+    } else {
+        right
+            .cols
+            .iter()
+            .map(|col| {
+                if col.is_empty() {
+                    0.0
+                } else {
+                    col.iter()
+                        .map(|&(tb, ib)| lookup.bubble_x_by_seq[tb][ib])
+                        .sum::<f64>()
+                        / (col.len() as f64)
+                }
+            })
+            .collect()
+    };
+    let l_is_anc: Vec<bool> = if want_wsp {
+        Vec::new()
+    } else {
+        left.cols
+            .iter()
+            .map(|col| 2 * col.len() >= left.taxa.len())
+            .collect()
+    };
+    let r_is_anc: Vec<bool> = if want_wsp {
+        Vec::new()
+    } else {
+        right
+            .cols
+            .iter()
+            .map(|col| 2 * col.len() >= right.taxa.len())
+            .collect()
+    };
     let l_cod: Vec<f64> = if mode == SeqMode::Hybrid {
         left.cols
             .iter()
@@ -2372,50 +2890,56 @@ fn align_subprofiles_5state(
         }
     }
 
-    let mut row_cands: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); ml];
-    for (li, &ta) in left.taxa.iter().enumerate() {
-        let lp_col = &left_pos_to_col[li];
-        for &(tb, w) in &kept_l_pairs[li] {
-            if w == 0.0 {
-                continue;
-            }
-            let rp_col = &right_pos_to_col[right_slot[tb]];
-            if ta < tb {
-                for &(ia, ib, prob) in lookup.pair_edges_lt(ta, tb) {
-                    let p = lp_col[ia as usize];
-                    let q = rp_col[ib as usize];
-                    if p != usize::MAX && q != usize::MAX {
-                        let pf = prob as f64;
-                        row_cands[p].push((q, w * pf, pf));
-                    }
+    let mut row_cands: Vec<Vec<(usize, f64, f64)>> = if want_wsp {
+        Vec::new()
+    } else {
+        vec![Vec::new(); ml]
+    };
+    if !want_wsp {
+        for (li, &ta) in left.taxa.iter().enumerate() {
+            let lp_col = &left_pos_to_col[li];
+            for &(tb, w) in &kept_l_pairs[li] {
+                if w == 0.0 {
+                    continue;
                 }
-            } else {
-                for &(ib, ia, prob) in lookup.pair_edges_lt(tb, ta) {
-                    let p = lp_col[ia as usize];
-                    let q = rp_col[ib as usize];
-                    if p != usize::MAX && q != usize::MAX {
-                        let pf = prob as f64;
-                        row_cands[p].push((q, w * pf, pf));
+                let rp_col = &right_pos_to_col[right_slot[tb]];
+                if ta < tb {
+                    for &(ia, ib, prob) in lookup.pair_edges_lt(ta, tb) {
+                        let p = lp_col[ia as usize];
+                        let q = rp_col[ib as usize];
+                        if p != usize::MAX && q != usize::MAX {
+                            let pf = prob as f64;
+                            row_cands[p].push((q, w * pf, pf));
+                        }
+                    }
+                } else {
+                    for &(ib, ia, prob) in lookup.pair_edges_lt(tb, ta) {
+                        let p = lp_col[ia as usize];
+                        let q = rp_col[ib as usize];
+                        if p != usize::MAX && q != usize::MAX {
+                            let pf = prob as f64;
+                            row_cands[p].push((q, w * pf, pf));
+                        }
                     }
                 }
             }
         }
-    }
 
-    for vec_p in &mut row_cands {
-        if vec_p.len() > 1 {
-            vec_p.sort_unstable_by_key(|x| x.0);
-            let mut w_idx = 0usize;
-            for r_idx in 1..vec_p.len() {
-                if vec_p[r_idx].0 == vec_p[w_idx].0 {
-                    vec_p[w_idx].1 += vec_p[r_idx].1;
-                    vec_p[w_idx].2 += vec_p[r_idx].2;
-                } else {
-                    w_idx += 1;
-                    vec_p[w_idx] = vec_p[r_idx];
+        for vec_p in &mut row_cands {
+            if vec_p.len() > 1 {
+                vec_p.sort_unstable_by_key(|x| x.0);
+                let mut w_idx = 0usize;
+                for r_idx in 1..vec_p.len() {
+                    if vec_p[r_idx].0 == vec_p[w_idx].0 {
+                        vec_p[w_idx].1 += vec_p[r_idx].1;
+                        vec_p[w_idx].2 += vec_p[r_idx].2;
+                    } else {
+                        w_idx += 1;
+                        vec_p[w_idx] = vec_p[r_idx];
+                    }
                 }
+                vec_p.truncate(w_idx + 1);
             }
-            vec_p.truncate(w_idx + 1);
         }
     }
 
@@ -2436,6 +2960,12 @@ fn align_subprofiles_5state(
     let horizon_reentry_cost: f64 = sensitivity.horizon_reentry_cost;
     let fine_merge_horizon: f64 = sensitivity.fine_merge_horizon;
     let s_fine_gate: f64 = (0.35 * fine_merge_horizon).min(0.15);
+    let w_total_cross: f64 = kept_l_pairs
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|&(_, w)| w)
+        .sum::<f64>()
+        .max(1e-9);
 
     let mut joint_counts = vec![0.0f64; k_dim];
     let mut eval_merge_gain = |p_idx: usize, q_idx: usize, w_prob_sum: f64| -> Option<f64> {
@@ -2453,11 +2983,12 @@ fn align_subprofiles_5state(
         }
         let s_fine = if denom > 0.0 { w_prob_sum / denom } else { 0.0 };
         let max_bub = l_bub[p_idx].max(r_bub[q_idx]);
+        let bub_cap = if fine_merge_horizon < 0.45 { 0.65 } else { 0.40 };
         let p_eff = if left.cols[p_idx].len() + right.cols[q_idx].len() >= 3
             && s_fine >= s_fine_gate
-            && max_bub < 0.40
+            && max_bub < bub_cap
         {
-            let bub_gate = ((0.40 - max_bub) / 0.40).clamp(0.0, 1.0);
+            let bub_gate = ((bub_cap - max_bub) / bub_cap).clamp(0.0, 1.0);
             let (ref lc, l_n, l_lp) = l_prof[p_idx];
             let (ref rc, r_n, r_lp) = r_prof[q_idx];
             for k in 0..k_dim {
@@ -2473,7 +3004,12 @@ fn align_subprofiles_5state(
             s_fine
         };
         if p_eff > fine_merge_horizon {
-            Some(p_eff - fine_merge_horizon)
+            let w_scale = if fine_merge_horizon < 0.45 {
+                0.35 + 0.65 * (denom / w_total_cross).clamp(0.0, 1.0).sqrt()
+            } else {
+                1.0
+            };
+            Some(w_scale * (p_eff - fine_merge_horizon))
         } else {
             None
         }
@@ -2494,6 +3030,503 @@ fn align_subprofiles_5state(
             bt[dst_b] = (op << 3) | (prev_s as u8);
         }
     }
+
+    // Occupancy-weighted first-principles mechanistic SymLogOdds + Consistency profile-profile DP
+    // for `profile_rescue_level >= 2` inside verified multi-taxon (`m_comp >= 3`) divergent protein
+    // homology components (`raw_t_q75 >= 0.50`). Strictly guarded by Yu-Altschul compositional bias
+    // subtraction (`e_shuf - e_pi0`) and local ±6 active-column Shannon entropy (`H >= 2.10 bits`).
+    struct WspDpCtx {
+        f_left: Vec<[f32; 20]>,
+        u_left: Vec<[f32; 20]>,
+        f_right: Vec<[f32; 20]>,
+        u_right: Vec<[f32; 20]>,
+        occ_l: Vec<f64>,
+        occ_r: Vec<f64>,
+        span_l: Vec<f32>,
+        span_r: Vec<f32>,
+        l_ok: Vec<bool>,
+        r_ok: Vec<bool>,
+        cons_rows: Vec<Vec<(usize, f32)>>,
+        cov_nu: f32,
+        b_null: f64,
+        bio_scale: f32,
+        /// When `nl == 1`, precomputed `[20 * mr]` exact `SymLogOdds - b_null` table (`s_bio` in O(1)!).
+        pssm_l1: Option<(Vec<u8>, Vec<f32>)>,
+        /// When `nr == 1`, precomputed `[20 * ml]` exact `SymLogOdds - b_null` table (`s_bio` in O(1)!).
+        pssm_r1: Option<(Vec<u8>, Vec<f32>)>,
+    }
+
+    let wsp_ctx: Option<WspDpCtx> = if want_wsp {
+        let mut cross_dists: Vec<f64> = Vec::with_capacity(nl * nr);
+        for &ta in &left.taxa {
+            for &tb in &right.taxa {
+                let d = dist_mat[ta * m_comp + tb];
+                if d.is_finite() && d > 0.0 {
+                    cross_dists.push(d);
+                }
+            }
+        }
+        let t_merge = if cross_dists.is_empty() {
+            0.20
+        } else {
+            cross_dists.sort_unstable_by(|a, b| a.total_cmp(b));
+            cross_dists[cross_dists.len() / 4].clamp(0.20, 2.40)
+        };
+        let t1 = (0.22 * t_merge).clamp(0.14, 0.45);
+        let t2 = (0.55 * t_merge).clamp(0.35, 1.15);
+        let t3 = (1.10 * t_merge).clamp(0.70, 2.10);
+        let pi0 = default_background_pi(SeqMode::Protein, gc);
+        let p1 = build_mechanistic_aa_matrix_default_pi_cached(t1, gc);
+        let p2 = build_mechanistic_aa_matrix_default_pi_cached(t2, gc);
+        let p3 = build_mechanistic_aa_matrix_default_pi_cached(t3, gc);
+        let mut r_mat = [[0.0f64; 20]; 20];
+        let mut s_self = 0.0f64;
+        for a in 0..20 {
+            for b in 0..20 {
+                let p_mix =
+                    0.35 * p1[a * 20 + b] + 0.45 * p2[a * 20 + b] + 0.20 * p3[a * 20 + b];
+                r_mat[a][b] = p_mix / pi0[b].max(1e-12);
+            }
+            s_self += pi0[a] * r_mat[a][a].max(1e-12).ln();
+        }
+        let bio_scale = (2.22 / s_self.max(0.50)).clamp(0.65, 1.15) as f32;
+        const PSEUDO: f64 = 0.05;
+        let tot_nu_l: f64 = left.taxa.iter().map(|&t| taxon_nu[t]).sum::<f64>().max(1e-9);
+        let tot_nu_r: f64 = right.taxa.iter().map(|&t| taxon_nu[t]).sum::<f64>().max(1e-9);
+
+        let mut f_left: Vec<[f32; 20]> = Vec::with_capacity(ml);
+        let mut u_left: Vec<[f32; 20]> = Vec::with_capacity(ml);
+        let mut f_left_w: Vec<[f64; 20]> = Vec::with_capacity(ml);
+        let mut occ_l: Vec<f64> = Vec::with_capacity(ml);
+        let mut l_has_res: Vec<bool> = Vec::with_capacity(ml);
+        let mut fbar_l = [0.0f64; 20];
+        let mut ubar_l = [0.0f64; 20];
+        let mut wtot_l = 0.0f64;
+        for p in 0..ml {
+            let mut cnt = [0.0f64; 20];
+            let mut n_eff = 0.0f64;
+            for &(ta, ia) in &left.cols[p] {
+                let sym = comp_seqs[ta].sym_proj[ia] as usize;
+                if sym < 20 {
+                    let w = taxon_nu[ta];
+                    cnt[sym] += w;
+                    n_eff += w;
+                }
+            }
+            l_has_res.push(n_eff > 0.0);
+            let inv = 1.0 / (n_eff + PSEUDO);
+            let mut f = [0.0f64; 20];
+            let mut f32v = [0.0f32; 20];
+            let mut fr = [0.0f64; 20];
+            for a in 0..20 {
+                f[a] = (cnt[a] + PSEUDO * pi0[a]) * inv;
+                f32v[a] = f[a] as f32;
+                fbar_l[a] += n_eff * f[a];
+                let fa = f[a];
+                let row_a = &r_mat[a];
+                for b in 0..20 {
+                    fr[b] += fa * row_a[b];
+                }
+            }
+            let mut u32v = [0.0f32; 20];
+            for b in 0..20 {
+                let lv = fr[b].max(1e-12).ln();
+                u32v[b] = lv as f32;
+                ubar_l[b] += n_eff * lv;
+            }
+            wtot_l += n_eff;
+            f_left.push(f32v);
+            u_left.push(u32v);
+            f_left_w.push(cnt);
+            occ_l.push((n_eff / tot_nu_l).clamp(0.0, 1.0));
+        }
+        if wtot_l > 0.0 {
+            for a in 0..20 {
+                fbar_l[a] /= wtot_l;
+                ubar_l[a] /= wtot_l;
+            }
+        }
+
+        let mut f_right: Vec<[f32; 20]> = Vec::with_capacity(mr);
+        let mut u_right: Vec<[f32; 20]> = Vec::with_capacity(mr);
+        let mut f_right_w: Vec<[f64; 20]> = Vec::with_capacity(mr);
+        let mut occ_r: Vec<f64> = Vec::with_capacity(mr);
+        let mut r_has_res: Vec<bool> = Vec::with_capacity(mr);
+        let mut fbar_r = [0.0f64; 20];
+        let mut ubar_r = [0.0f64; 20];
+        let mut wtot_r = 0.0f64;
+        for q in 0..mr {
+            let mut cnt = [0.0f64; 20];
+            let mut n_eff = 0.0f64;
+            for &(tb, ib) in &right.cols[q] {
+                let sym = comp_seqs[tb].sym_proj[ib] as usize;
+                if sym < 20 {
+                    let w = taxon_nu[tb];
+                    cnt[sym] += w;
+                    n_eff += w;
+                }
+            }
+            r_has_res.push(n_eff > 0.0);
+            let inv = 1.0 / (n_eff + PSEUDO);
+            let mut f = [0.0f64; 20];
+            let mut f32v = [0.0f32; 20];
+            let mut fr = [0.0f64; 20];
+            for b in 0..20 {
+                f[b] = (cnt[b] + PSEUDO * pi0[b]) * inv;
+                f32v[b] = f[b] as f32;
+                fbar_r[b] += n_eff * f[b];
+                let fb = f[b];
+                let row_b = &r_mat[b];
+                for a in 0..20 {
+                    fr[a] += fb * row_b[a];
+                }
+            }
+            let mut u32v = [0.0f32; 20];
+            for a in 0..20 {
+                let lv = fr[a].max(1e-12).ln();
+                u32v[a] = lv as f32;
+                ubar_r[a] += n_eff * lv;
+            }
+            wtot_r += n_eff;
+            f_right.push(f32v);
+            u_right.push(u32v);
+            f_right_w.push(cnt);
+            occ_r.push((n_eff / tot_nu_r).clamp(0.0, 1.0));
+        }
+        if wtot_r > 0.0 {
+            for b in 0..20 {
+                fbar_r[b] /= wtot_r;
+                ubar_r[b] /= wtot_r;
+            }
+        }
+
+                // Local ±6 active-column Shannon entropy guard (rejects low-complexity IDRs)
+                let compute_low_comp = |fw: &[[f64; 20]], cols: &[Vec<(usize, usize)>], n_tax: usize| -> Vec<bool> {
+                    let m_len = fw.len();
+                    let min_occ = if n_tax >= 6 { (n_tax / 4).max(2) } else { 1 };
+                    let active: Vec<usize> = (0..m_len).filter(|&i| cols[i].len() >= min_occ).collect();
+                    let mut out = vec![false; m_len];
+                    if active.len() < 10 {
+                        return out;
+                    }
+                    let mut pref = vec![[0.0f64; 20]; active.len() + 1];
+                    let mut ptot = vec![0.0f64; active.len() + 1];
+                    for (idx, &ci) in active.iter().enumerate() {
+                        let mut s = 0.0;
+                        for a in 0..20 {
+                            pref[idx + 1][a] = pref[idx][a] + fw[ci][a];
+                            s += fw[ci][a];
+                        }
+                        ptot[idx + 1] = ptot[idx] + s;
+                    }
+                    let mut active_low = vec![false; active.len()];
+                    for idx in 0..active.len() {
+                        let lo = idx.saturating_sub(6);
+                        let hi = (idx + 7).min(active.len());
+                        let tot = ptot[hi] - ptot[lo];
+                        if tot > 0.0 {
+                            let mut h = 0.0f64;
+                            for a in 0..20 {
+                                let p = (pref[hi][a] - pref[lo][a]) / tot;
+                                if p > 1e-12 {
+                                    h -= p * p.log2();
+                                }
+                            }
+                            active_low[idx] = h < 2.10;
+                        }
+                    }
+                    let mut cur = 0usize;
+                    for i in 0..m_len {
+                        while cur + 1 < active.len() && active[cur + 1] <= i {
+                            cur += 1;
+                        }
+                        let nearest = if cur + 1 < active.len()
+                            && active[cur + 1].abs_diff(i) < active[cur].abs_diff(i)
+                        {
+                            cur + 1
+                        } else {
+                            cur
+                        };
+                        out[i] = active_low[nearest];
+                    }
+                    out
+                };
+
+                let l_low = compute_low_comp(&f_left_w, &left.cols, nl);
+                let r_low = compute_low_comp(&f_right_w, &right.cols, nr);
+
+                let mut e_shuf = 0.0f64;
+                let mut e_pi0 = 0.0f64;
+                for a in 0..20 {
+                    e_shuf += 0.5 * (fbar_r[a] * ubar_l[a] + fbar_l[a] * ubar_r[a]);
+                    e_pi0 += 0.5 * (pi0[a] * ubar_l[a] + pi0[a] * ubar_r[a]);
+                }
+                // Exact Yu-Altschul depth-adaptive zero-mean null:
+                // - On 1x1 pairs, e_pi0 ~ -0.69; on 22x22 profiles, e_pi0 ~ -0.28;
+                // - On low-complexity repeats (poly-Q / DE-rich), e_shuf >> e_pi0;
+                // Subtracting e_shuf.max(e_pi0) sets E_rand[s_sym - b_null] <= 0.0 at EVERY depth!
+                let b_null = e_shuf.max(e_pi0);
+
+                // Exact semi-global active span at every inter-column boundary c in 0..=m_len:
+                // fraction of phylogenetic weight whose first residue is < c and last residue is >= c.
+                // Equals 0 at terminal overhangs (exact free end-gaps even for partial sequences)
+                // and ~1.0 throughout the conserved core (no dilution from gappy loop columns).
+                let compute_span = |cols: &[Vec<(usize, usize)>], tot_nu: f64| -> Vec<f32> {
+                    let m_len = cols.len();
+                    let mut first_c = vec![usize::MAX; m_comp];
+                    let mut last_c = vec![0usize; m_comp];
+                    for (ci, col) in cols.iter().enumerate() {
+                        for &(t, _) in col {
+                            if first_c[t] == usize::MAX {
+                                first_c[t] = ci;
+                            }
+                            last_c[t] = ci;
+                        }
+                    }
+                    let mut diff = vec![0.0f64; m_len + 2];
+                    for t in 0..m_comp {
+                        if first_c[t] != usize::MAX && first_c[t] < last_c[t] {
+                            let w = taxon_nu[t] / tot_nu;
+                            diff[first_c[t] + 1] += w;
+                            diff[last_c[t] + 1] -= w;
+                        }
+                    }
+                    let mut span = vec![0.0f32; m_len + 1];
+                    let mut acc = 0.0f64;
+                    for c in 0..=m_len {
+                        acc += diff[c];
+                        span[c] = acc.clamp(0.0, 1.0) as f32;
+                    }
+                    span
+                };
+                let span_l = compute_span(&left.cols, tot_nu_l);
+                let span_r = compute_span(&right.cols, tot_nu_r);
+
+                // Guard strictly on local Shannon entropy (!l_low / !r_low) + Yu-Altschul b_null
+                // rather than pairwise bubble posterior `l_bub`, because pairwise CoarseBubble
+                // triggers on divergent globular domains (e.g. RdRp N-fingers / C-thumb) that
+                // multi-taxon profile-profile alignment resolves cleanly.
+                let l_ok: Vec<bool> = (0..ml)
+                    .map(|p| !l_low[p] && l_has_res[p])
+                    .collect();
+                let r_ok: Vec<bool> = (0..mr)
+                    .map(|q| !r_low[q] && r_has_res[q])
+                    .collect();
+
+                // Exact SOP consistency matrix normalized by ALL cross-clade phylogenetic weight
+                // (tot_nu_l * tot_nu_r), matching score_alignment_cohort_mdl 1-to-1 so sparse noisy
+                // edges on divergent splits (e.g. 3/400 pairs) are weighted by their true fraction.
+                let inv_cross_nu = 1.0 / (tot_nu_l * tot_nu_r).max(1e-12);
+                let mut cons_rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ml];
+                let mut cov_nu_acc = 0.0f64;
+                for (li, &ta) in left.taxa.iter().enumerate() {
+                    let lp_col = &left_pos_to_col[li];
+                    let nu_a = taxon_nu[ta];
+                    for (ri, &tb) in right.taxa.iter().enumerate() {
+                        let (lo_t, hi_t) = if ta < tb { (ta, tb) } else { (tb, ta) };
+                        let edges = lookup.pair_edges_lt(lo_t, hi_t);
+                        if edges.is_empty() {
+                            continue;
+                        }
+                        let w_pair = nu_a
+                            * taxon_nu[tb]
+                            * (0.45 + 0.55 * lookup.pair_rel(ta, tb).clamp(0.0, 1.0).sqrt())
+                            * inv_cross_nu;
+                        if w_pair <= 0.0 {
+                            continue;
+                        }
+                        cov_nu_acc += w_pair;
+                        let rp_col = &right_pos_to_col[ri];
+                        if ta < tb {
+                            for &(ia, ib, prob) in edges {
+                                let pf = prob as f64;
+                                if pf >= 0.04 {
+                                    let p = lp_col[ia as usize];
+                                    let q = rp_col[ib as usize];
+                                    if p != usize::MAX && q != usize::MAX {
+                                        let pt = if pf >= 0.15 { pf } else { pf * (pf / 0.15) };
+                                        cons_rows[p].push((q, (w_pair * pt) as f32));
+                                    }
+                                }
+                            }
+                        } else {
+                            for &(ib, ia, prob) in edges {
+                                let pf = prob as f64;
+                                if pf >= 0.04 {
+                                    let p = lp_col[ia as usize];
+                                    let q = rp_col[ib as usize];
+                                    if p != usize::MAX && q != usize::MAX {
+                                        let pt = if pf >= 0.15 { pf } else { pf * (pf / 0.15) };
+                                        cons_rows[p].push((q, (w_pair * pt) as f32));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for vec_p in &mut cons_rows {
+                    if vec_p.len() > 1 {
+                        vec_p.sort_unstable_by_key(|x| x.0);
+                        let mut w_idx = 0usize;
+                        for r_idx in 1..vec_p.len() {
+                            if vec_p[r_idx].0 == vec_p[w_idx].0 {
+                                vec_p[w_idx].1 += vec_p[r_idx].1;
+                            } else {
+                                w_idx += 1;
+                                vec_p[w_idx] = vec_p[r_idx];
+                            }
+                        }
+                        vec_p.truncate(w_idx + 1);
+                    }
+                }
+
+                let pssm_l1 = if nl == 1 {
+                    let mut l_sym = vec![20u8; ml];
+                    let mut rep_p = [usize::MAX; 20];
+                    for p in 0..ml {
+                        if l_ok[p] && left.cols[p].len() == 1 {
+                            let (ta, ia) = left.cols[p][0];
+                            let s = comp_seqs[ta].sym_proj[ia] as usize;
+                            if s < 20 {
+                                l_sym[p] = s as u8;
+                                if rep_p[s] == usize::MAX {
+                                    rep_p[s] = p;
+                                }
+                            }
+                        }
+                    }
+                    let mut tbl = vec![0.0f32; 20 * mr];
+                    for a in 0..20 {
+                        let rp = rep_p[a];
+                        if rp == usize::MAX {
+                            continue;
+                        }
+                        let ul = &u_left[rp];
+                        let fl = &f_left[rp];
+                        let row_out = &mut tbl[a * mr..(a + 1) * mr];
+                        for q in 0..mr {
+                            let fr = &f_right[q];
+                            let ur = &u_right[q];
+                            let mut s0 = 0.0f32;
+                            let mut s1 = 0.0f32;
+                            let mut s2 = 0.0f32;
+                            let mut s3 = 0.0f32;
+                            for k in (0..20).step_by(4) {
+                                s0 = ul[k].mul_add(fr[k], fl[k].mul_add(ur[k], s0));
+                                s1 = ul[k + 1].mul_add(fr[k + 1], fl[k + 1].mul_add(ur[k + 1], s1));
+                                s2 = ul[k + 2].mul_add(fr[k + 2], fl[k + 2].mul_add(ur[k + 2], s2));
+                                s3 = ul[k + 3].mul_add(fr[k + 3], fl[k + 3].mul_add(ur[k + 3], s3));
+                            }
+                            row_out[q] = 0.5f32 * ((s0 + s1) + (s2 + s3));
+                        }
+                    }
+                    Some((l_sym, tbl))
+                } else {
+                    None
+                };
+                let pssm_r1 = if nl > 1 && nr == 1 {
+                    let mut r_sym = vec![20u8; mr];
+                    let mut rep_q = [usize::MAX; 20];
+                    for q in 0..mr {
+                        if r_ok[q] && right.cols[q].len() == 1 {
+                            let (tb, ib) = right.cols[q][0];
+                            let s = comp_seqs[tb].sym_proj[ib] as usize;
+                            if s < 20 {
+                                r_sym[q] = s as u8;
+                                if rep_q[s] == usize::MAX {
+                                    rep_q[s] = q;
+                                }
+                            }
+                        }
+                    }
+                    let mut tbl = vec![0.0f32; 20 * ml];
+                    for a in 0..20 {
+                        let rq = rep_q[a];
+                        if rq == usize::MAX {
+                            continue;
+                        }
+                        let ur = &u_right[rq];
+                        let fr = &f_right[rq];
+                        let row_out = &mut tbl[a * ml..(a + 1) * ml];
+                        for p in 0..ml {
+                            let fl = &f_left[p];
+                            let ul = &u_left[p];
+                            let mut s0 = 0.0f32;
+                            let mut s1 = 0.0f32;
+                            let mut s2 = 0.0f32;
+                            let mut s3 = 0.0f32;
+                            for k in (0..20).step_by(4) {
+                                s0 = ul[k].mul_add(fr[k], fl[k].mul_add(ur[k], s0));
+                                s1 = ul[k + 1].mul_add(fr[k + 1], fl[k + 1].mul_add(ur[k + 1], s1));
+                                s2 = ul[k + 2].mul_add(fr[k + 2], fl[k + 2].mul_add(ur[k + 2], s2));
+                                s3 = ul[k + 3].mul_add(fr[k + 3], fl[k + 3].mul_add(ur[k + 3], s3));
+                            }
+                            row_out[p] = 0.5f32 * ((s0 + s1) + (s2 + s3));
+                        }
+                    }
+                    Some((r_sym, tbl))
+                } else {
+                    None
+                };
+
+                Some(WspDpCtx {
+                    f_left,
+                    u_left,
+                    f_right,
+                    u_right,
+                    occ_l,
+                    occ_r,
+                    span_l,
+                    span_r,
+                    l_ok,
+                    r_ok,
+                    cons_rows,
+                    cov_nu: cov_nu_acc.clamp(0.0, 1.0) as f32,
+                    b_null,
+                    bio_scale,
+                    pssm_l1,
+                    pssm_r1,
+                })
+    } else {
+        None
+    };
+
+    #[inline(always)]
+    fn sym_dot20_f32(ul: &[f32; 20], fr: &[f32; 20], fl: &[f32; 20], ur: &[f32; 20]) -> f32 {
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        for k in (0..20).step_by(4) {
+            s0 = ul[k].mul_add(fr[k], fl[k].mul_add(ur[k], s0));
+            s1 = ul[k + 1].mul_add(fr[k + 1], fl[k + 1].mul_add(ur[k + 1], s1));
+            s2 = ul[k + 2].mul_add(fr[k + 2], fl[k + 2].mul_add(ur[k + 2], s2));
+            s3 = ul[k + 3].mul_add(fr[k + 3], fl[k + 3].mul_add(ur[k + 3], s3));
+        }
+        0.5f32 * ((s0 + s1) + (s2 + s3))
+    }
+
+    #[inline(always)]
+    fn relax_dp_f32(
+        row: &mut [f32],
+        bt: &mut [u8],
+        dst_r: usize,
+        dst_b: usize,
+        cand_val: f32,
+        op: u8,
+        prev_s: usize,
+    ) {
+        if cand_val > row[dst_r] {
+            row[dst_r] = cand_val;
+            bt[dst_b] = (op << 3) | (prev_s as u8);
+        }
+    }
+
+    let use_wsp_dp = wsp_ctx.is_some();
+    const WSP_GOPEN_BASE: f32 = 5.60;
+    const WSP_GEXT: f32 = 0.20;
+    const WSP_CONS_WEIGHT: f32 = 8.0;
+    const WSP_COV_BETA: f32 = 0.20;
 
     let ops: Vec<u8> = if mode == SeqMode::Hybrid {
         // 9-State Mod-3 Frame-Preserving Hybrid Automaton:
@@ -2834,6 +3867,330 @@ fn align_subprofiles_5state(
             ops_h.reverse();
             ops_h
         }
+    } else if let Some(ref wctx) = wsp_ctx {
+        // Occupancy-weighted 5-state Affine Homology-Horizon Automaton combining SQUINT's
+        // consistent pairwise transducer posteriors with first-principles mechanistic SymLogOdds.
+        // Uses exact bilinear FMA dot products (zero ln() inside DP), free N/C overhangs,
+        // and strict low-complexity IDR abstinence (S_M forbidden on low-entropy columns).
+        let use_band = ml * mr > 160_000;
+        let (q_lo, q_hi) = if !use_band {
+            (vec![0usize; ml + 1], vec![mr; ml + 1])
+        } else {
+            let mut pos_rows_b: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ml];
+            let mut k_pos_b = 0usize;
+            let anchor_thr = 0.06f32 * wctx.cov_nu.max(0.08f32);
+            for p_idx in 0..ml {
+                for &(q_idx, cons_val) in &wctx.cons_rows[p_idx] {
+                    if cons_val >= anchor_thr {
+                        pos_rows_b[p_idx].push((q_idx + 1, cons_val as f64));
+                        k_pos_b += 1;
+                    }
+                }
+            }
+            if k_pos_b < 12 {
+                if ml * mr <= 600_000 {
+                    (vec![0usize; ml + 1], vec![mr; ml + 1])
+                } else {
+                    const BAND_HW: usize = 256;
+                    let mut ql = vec![0usize; ml + 1];
+                    let mut qh = vec![mr; ml + 1];
+                    for p in 0..=ml {
+                        let center = (p * mr) / ml.max(1);
+                        ql[p] = center.saturating_sub(BAND_HW);
+                        qh[p] = (center + BAND_HW).min(mr);
+                    }
+                    ql[0] = 0;
+                    qh[ml] = mr;
+                    (ql, qh)
+                }
+            } else {
+                let mut bit: Vec<(f64, usize)> = vec![(0.0, usize::MAX); mr + 1];
+                let mut chain_nodes: Vec<(usize, usize, usize)> = Vec::with_capacity(k_pos_b);
+                let mut row_tmp: Vec<(usize, usize, f64, usize)> = Vec::new();
+                let mut best_chain_sc = -1.0f64;
+                let mut best_chain_end = usize::MAX;
+                for p in 1..=ml {
+                    if pos_rows_b[p - 1].is_empty() {
+                        continue;
+                    }
+                    row_tmp.clear();
+                    for &(q, gain) in &pos_rows_b[p - 1] {
+                        let mut idx = q - 1;
+                        let mut b_sc = 0.0f64;
+                        let mut b_idx = usize::MAX;
+                        while idx > 0 {
+                            let (v, vi) = bit[idx];
+                            if v > b_sc {
+                                b_sc = v;
+                                b_idx = vi;
+                            }
+                            idx -= idx.isolate_lowest_one();
+                        }
+                        row_tmp.push((p, q, b_sc + gain, b_idx));
+                    }
+                    for &(cp, cq, sc, prev_idx) in &row_tmp {
+                        let cid = chain_nodes.len();
+                        chain_nodes.push((cp, cq, prev_idx));
+                        if sc > best_chain_sc {
+                            best_chain_sc = sc;
+                            best_chain_end = cid;
+                        }
+                        let mut idx = cq;
+                        while idx <= mr {
+                            if sc > bit[idx].0 {
+                                bit[idx] = (sc, cid);
+                            }
+                            idx += idx.isolate_lowest_one();
+                        }
+                    }
+                }
+                let mut chain: Vec<(usize, usize)> = Vec::new();
+                let mut cur = best_chain_end;
+                while cur != usize::MAX {
+                    let (cp, cq, prev) = chain_nodes[cur];
+                    chain.push((cp, cq));
+                    cur = prev;
+                }
+                chain.reverse();
+                const W_PROF: usize = 160;
+                let mut ql = vec![mr; ml + 1];
+                let mut qh = vec![0usize; ml + 1];
+                let mut mark = |p: usize, lo: usize, hi: usize| {
+                    ql[p] = ql[p].min(lo.min(mr));
+                    qh[p] = qh[p].max(hi.min(mr));
+                };
+                let mark_span = |mark_fn: &mut dyn FnMut(usize, usize, usize),
+                                 pa: usize,
+                                 qa: usize,
+                                 pb: usize,
+                                 qb: usize| {
+                    let dp = pb - pa;
+                    let dq = qb - qa;
+                    for p in pa..=pb {
+                        let center = qa
+                            + (((p - pa) as u64 * (dq as u64)) / (dp.max(1) as u64)) as usize;
+                        mark_fn(p, center.saturating_sub(W_PROF), (center + W_PROF).min(mr));
+                    }
+                };
+                let (p0, q0) = chain[0];
+                mark_span(&mut mark, 0, 0, p0, q0);
+                for r in 0..chain.len().saturating_sub(1) {
+                    let (pa, qa) = chain[r];
+                    let (pb, qb) = chain[r + 1];
+                    mark_span(&mut mark, pa, qa, pb, qb);
+                }
+                let &(pl, qlast) = chain.last().unwrap();
+                mark_span(&mut mark, pl, qlast, ml, mr);
+                ql[0] = 0;
+                qh[ml] = mr;
+                for p in (0..ml).rev() {
+                    ql[p] = ql[p].min(ql[p + 1]);
+                }
+                for p in 1..=ml {
+                    qh[p] = qh[p].max(qh[p - 1]);
+                }
+                for p in 0..ml {
+                    if ql[p + 1] > qh[p] {
+                        qh[p] = ql[p + 1];
+                    }
+                }
+                for p in 1..=ml {
+                    qh[p] = qh[p].max(qh[p - 1]);
+                }
+                (ql, qh)
+            }
+        };
+
+        let mut row_off = Vec::with_capacity(ml + 2);
+        row_off.push(0usize);
+        let mut max_w = 0usize;
+        for p in 0..=ml {
+            let w = q_hi[p] - q_lo[p] + 1;
+            if w > max_w {
+                max_w = w;
+            }
+            row_off.push(row_off[p] + w);
+        }
+
+        let mut dp_prev = vec![f32::NEG_INFINITY; max_w * N_MS];
+        let mut dp_cur = vec![f32::NEG_INFINITY; max_w * N_MS];
+        let mut bt = vec![0u8; row_off[ml + 1] * N_MS];
+        let b_null_f = wctx.b_null as f32;
+        // Scale gap-open proportionally to cross-clade consistency coverage so the
+        // effective gap-to-match ratio stays invariant from 0%-coverage deep splits
+        // to 100%-coverage close subclades.
+        let wsp_gopen = WSP_GOPEN_BASE + WSP_COV_BETA * WSP_CONS_WEIGHT * wctx.cov_nu;
+
+        for p in 0..=ml {
+            let c_lo = q_lo[p];
+            let c_hi = q_hi[p];
+            let c_w = c_hi - c_lo + 1;
+            dp_cur[..c_w * N_MS].fill(f32::NEG_INFINITY);
+            if p == 0 {
+                dp_cur[S_M] = 0.0f32;
+            }
+            let (p_lo, p_hi) = if p >= 1 {
+                (q_lo[p - 1], q_hi[p - 1])
+            } else {
+                (1, 0)
+            };
+            let c_base = row_off[p];
+            let mut cand_cursor = 0usize;
+            let row = if p >= 1 { &wctx.cons_rows[p - 1][..] } else { &[] };
+            let (ol, l_ok_p) = if p >= 1 {
+                (wctx.occ_l[p - 1] as f32, wctx.l_ok[p - 1])
+            } else {
+                (0.0f32, false)
+            };
+            let span_l_p = wctx.span_l[p];
+            let pssm_l_row: Option<&[f32]> = if p >= 1 {
+                wctx.pssm_l1.as_ref().and_then(|(syms, tbl)| {
+                    let a = syms[p - 1] as usize;
+                    if a < 20 {
+                        Some(&tbl[a * mr..(a + 1) * mr])
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            for q in c_lo..=c_hi {
+                if p == 0 && q == 0 {
+                    continue;
+                }
+                let qc = q - c_lo;
+                let dst_b_base = (c_base + qc) * N_MS;
+                if p >= 1 && q >= p_lo && q <= p_hi {
+                    let qp = q - p_lo;
+                    let w_l_span = ol * wctx.span_r[q];
+                    let ge_l = WSP_GEXT * w_l_span;
+                    let go_l = wsp_gopen * w_l_span;
+                    let bo_l = if l_ok_p { go_l } else { 0.0f32 };
+                    let be_l = if l_ok_p { ge_l } else { 0.0f32 };
+
+                    let v_m = dp_prev[qp * N_MS + S_M] - go_l;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_L, dst_b_base + S_L, v_m, 2, S_M);
+                    let v_l = dp_prev[qp * N_MS + S_L] - ge_l;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_L, dst_b_base + S_L, v_l, 2, S_L);
+
+                    let v_r = dp_prev[qp * N_MS + S_R] - bo_l;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_BUB, dst_b_base + S_BUB, v_r, 2, S_R);
+                    let v_b = dp_prev[qp * N_MS + S_BUB] - be_l;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_BUB, dst_b_base + S_BUB, v_b, 2, S_BUB);
+                }
+                if q > c_lo {
+                    let or = wctx.occ_r[q - 1] as f32;
+                    let w_r_span = or * span_l_p;
+                    let ge_r = WSP_GEXT * w_r_span;
+                    let go_r = wsp_gopen * w_r_span;
+                    let r_ok_q = wctx.r_ok[q - 1];
+                    let bo_r = if r_ok_q { go_r } else { 0.0f32 };
+                    let be_r = if r_ok_q { ge_r } else { 0.0f32 };
+
+                    let v_m = dp_cur[(qc - 1) * N_MS + S_M] - go_r;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_R, dst_b_base + S_R, v_m, 3, S_M);
+                    let v_r = dp_cur[(qc - 1) * N_MS + S_R] - ge_r;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_R, dst_b_base + S_R, v_r, 3, S_R);
+
+                    let v_l = dp_cur[(qc - 1) * N_MS + S_L] - bo_r;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_BUB, dst_b_base + S_BUB, v_l, 3, S_L);
+                    let v_b = dp_cur[(qc - 1) * N_MS + S_BUB] - be_r;
+                    relax_dp_f32(&mut dp_cur, &mut bt, qc * N_MS + S_BUB, dst_b_base + S_BUB, v_b, 3, S_BUB);
+                }
+                if p >= 1 && q >= 1 && (q - 1) >= p_lo && (q - 1) <= p_hi {
+                    while cand_cursor < row.len() && row[cand_cursor].0 < q - 1 {
+                        cand_cursor += 1;
+                    }
+                    let cons_pq = if cand_cursor < row.len() && row[cand_cursor].0 == q - 1 {
+                        row[cand_cursor].1
+                    } else {
+                        0.0f32
+                    };
+                    let bio_ok = l_ok_p && wctx.r_ok[q - 1];
+                    if cons_pq > 0.0f32 || bio_ok {
+                        let or = wctx.occ_r[q - 1] as f32;
+                        let w_pq = ol * or;
+                        let s_bio = if bio_ok {
+                            let raw_dot = if let Some(prow) = pssm_l_row {
+                                prow[q - 1]
+                            } else if let Some((ref rsyms, ref rtbl)) = wctx.pssm_r1 {
+                                let a = rsyms[q - 1] as usize;
+                                if a < 20 {
+                                    rtbl[a * ml + (p - 1)]
+                                } else {
+                                    sym_dot20_f32(
+                                        &wctx.u_left[p - 1],
+                                        &wctx.f_right[q - 1],
+                                        &wctx.f_left[p - 1],
+                                        &wctx.u_right[q - 1],
+                                    )
+                                }
+                            } else {
+                                sym_dot20_f32(
+                                    &wctx.u_left[p - 1],
+                                    &wctx.f_right[q - 1],
+                                    &wctx.f_left[p - 1],
+                                    &wctx.u_right[q - 1],
+                                )
+                            };
+                            wctx.bio_scale * (raw_dot - b_null_f)
+                        } else {
+                            0.0f32
+                        };
+                        let gain = w_pq * s_bio + WSP_CONS_WEIGHT * cons_pq;
+                        let qp_prev = q - 1 - p_lo;
+                        let dst_r = qc * N_MS + S_M;
+                        let dst_b = dst_b_base + S_M;
+
+                        for &ps in &[S_M, S_L, S_R, S_BUB] {
+                            let cand = dp_prev[qp_prev * N_MS + ps] + gain;
+                            relax_dp_f32(&mut dp_cur, &mut bt, dst_r, dst_b, cand, 1, ps);
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut dp_prev, &mut dp_cur);
+        }
+
+        let end_q = mr - q_lo[ml];
+        let mut best_end_s = S_M;
+        let mut best_end_val = dp_prev[end_q * N_MS + S_M];
+        for &s in &[S_L, S_R, S_BUB] {
+            let val = dp_prev[end_q * N_MS + s];
+            if val > best_end_val {
+                best_end_val = val;
+                best_end_s = s;
+            }
+        }
+        let mut ops_wsp: Vec<u8> = Vec::with_capacity(ml + mr);
+        if !best_end_val.is_finite() {
+            ops_wsp.resize(ml, 2u8);
+            ops_wsp.resize(ml + mr, 3u8);
+        } else {
+            let mut cp = ml;
+            let mut cq = mr;
+            let mut cs = best_end_s;
+            while cp > 0 || cq > 0 {
+                let packed = bt[(row_off[cp] + (cq - q_lo[cp])) * N_MS + cs];
+                let op = packed >> 3;
+                let prev_s = (packed & 7) as usize;
+                ops_wsp.push(op);
+                match op {
+                    1 => {
+                        cp -= 1;
+                        cq -= 1;
+                    }
+                    2 => cp -= 1,
+                    3 => cq -= 1,
+                    _ => unreachable!(),
+                }
+                cs = prev_s;
+            }
+            ops_wsp.reverse();
+        }
+        ops_wsp
     } else if ml.max(mr) <= 1_200 {
         let w_dp = mr + 1;
         let row_dp_len = w_dp * N_MS;
@@ -3238,7 +4595,7 @@ fn align_subprofiles_5state(
         }
     };
 
-    let ops = if mode == SeqMode::Protein && sensitivity.profile_rescue_level > 0 {
+    let ops = if mode == SeqMode::Protein && sensitivity.profile_rescue_level > 0 && !use_wsp_dp {
         rescue_profile_corridor_ops(
             ops,
             &left,
@@ -3401,23 +4758,20 @@ fn uf_find(p: &mut [usize], x: usize) -> usize {
 const REGIME_LOCK_BUDGET_BYTES: usize = if cfg!(target_arch = "wasm32") {
     64 * 1024 * 1024
 } else {
-    256 * 1024 * 1024
+    512 * 1024 * 1024
 };
 
 #[inline]
 fn regime_lock_budget_exceeded(prepared: &[PreparedSeq], indices: Option<&[usize]>) -> bool {
-    let count = indices.map_or(prepared.len(), |v| v.len());
-    if count > 300 {
-        return true;
-    }
     let mut est_bytes = 0usize;
     let accum = |p: &PreparedSeq, acc: &mut usize| {
-        // Each populated sequence holds up to 2 * n_reg (~32) * L * K * 8 bytes across locks
+        // Account for actual populated regime locks (or worst-case 2 * n_reg * L * K * 8 if unpopulated)
+        let n_locks = p.local_coarse_locks.len().max(1);
         let per_seq = p
             .seq
             .len()
             .saturating_mul(p.seq.alpha_size)
-            .saturating_mul(2 * p.local_coarse_locks.len().max(1) * 8);
+            .saturating_mul(2 * n_locks * 8);
         *acc = acc.saturating_add(per_seq);
     };
     if let Some(idxs) = indices {
@@ -4635,8 +5989,16 @@ fn build_quick_component_profile(
     let comp_seqs: Vec<EncodedSeq> = comp_indices.iter().map(|&idx| prepared[idx].seq.clone()).collect();
     let comp_names: Vec<String> = comp_seqs.iter().map(|s| s.id.clone()).collect();
     let (tree_nodes, root_id, _) = tree.flatten_and_label(&comp_names);
-    let lookup = build_consistent_lookup(comp_indices, pair_map, &d_mat, seq_lens);
+    let lookup = build_consistent_lookup(
+        comp_indices,
+        pair_map,
+        &d_mat,
+        seq_lens,
+        AlignmentSensitivity::strict(),
+    );
     let taxon_nu = compute_taxon_nu(&d_mat, m);
+    // Pin quick component profile used inside cross-component rescue to strict no-rescue
+    // so intra-component accuracy upgrades cannot leak into homology-component partitioning.
     let prof = assemble_profile_on_tree(
         root_id,
         &tree_nodes,
@@ -4646,7 +6008,10 @@ fn build_quick_component_profile(
         &d_mat,
         &taxon_nu,
         m,
-        AlignmentSensitivity::strict(),
+        AlignmentSensitivity {
+            profile_rescue_level: 0,
+            ..AlignmentSensitivity::strict()
+        },
     );
 
     let mut pos_to_col: Vec<Vec<usize>> = comp_indices
@@ -5071,6 +6436,9 @@ struct CohortObjectiveCtx {
     active_pairs: Vec<(usize, usize, f64)>,
     single_dir_ln_p: Vec<f64>,
     sensitivity: AlignmentSensitivity,
+    wsp_r_mat: Option<[[f64; 20]; 20]>,
+    wsp_pi0: [f64; 20],
+    wsp_tot_nu: f64,
 }
 
 fn build_cohort_objective_ctx(
@@ -5141,7 +6509,29 @@ fn build_cohort_objective_ctx(
             single_dir_ln_p[t * k_dim + sym] = column_niche_mixture_ln_prob(mode, &tmp);
         }
     }
-    let _ = gc;
+    let (wsp_r_mat, wsp_pi0, wsp_tot_nu) = if mode == SeqMode::Protein
+        && sensitivity.profile_rescue_level >= 2
+        && sensitivity.fine_merge_horizon <= 0.25
+    {
+            let pi0 = default_background_pi(SeqMode::Protein, gc);
+            let p1 = build_mechanistic_aa_matrix_default_pi_cached(0.35, gc);
+            let p2 = build_mechanistic_aa_matrix_default_pi_cached(0.95, gc);
+            let p3 = build_mechanistic_aa_matrix_default_pi_cached(1.90, gc);
+            let mut r_mat = [[0.0f64; 20]; 20];
+            let mut pi_arr = [0.0f64; 20];
+            for a in 0..20 {
+                pi_arr[a] = pi0[a];
+                for b in 0..20 {
+                    let pm =
+                        0.35 * p1[a * 20 + b] + 0.45 * p2[a * 20 + b] + 0.20 * p3[a * 20 + b];
+                    r_mat[a][b] = pm / pi0[b].max(1e-12);
+                }
+            }
+            let tot_nu: f64 = taxon_nu.iter().sum::<f64>().max(1e-9);
+            (Some(r_mat), pi_arr, tot_nu)
+        } else {
+            (None, [0.0; 20], 1.0)
+        };
 
     CohortObjectiveCtx {
         m,
@@ -5152,6 +6542,9 @@ fn build_cohort_objective_ctx(
         active_pairs,
         single_dir_ln_p,
         sensitivity,
+        wsp_r_mat,
+        wsp_pi0,
+        wsp_tot_nu,
     }
 }
 
@@ -5162,7 +6555,7 @@ fn score_alignment_cohort_mdl(
     cols: &[Vec<(usize, usize)>],
     lookup: &ConsistentEdgeLookup,
     comp_seqs: &[EncodedSeq],
-    _gc: &GeneticCode,
+    gc: &GeneticCode,
     ctx: &CohortObjectiveCtx,
 ) -> f64 {
     let m = ctx.m;
@@ -5170,6 +6563,159 @@ fn score_alignment_cohort_mdl(
     if n_cols == 0 || m < 2 {
         return 0.0;
     }
+
+    let _ = gc;
+    let _ = ctx.wsp_tot_nu;
+    if let Some(ref r_mat) = ctx.wsp_r_mat {
+        // Exact tree-free global Sum-of-Pairs objective matching WspDpCtx:
+        //   LOO-SymLogOdds (exact Yu-Altschul zero-mean null, zero self-pair bias)
+        //   + consistent pairwise transducer bonus
+        //   - semi-global affine gap penalty (free N/C overhangs).
+        // All three terms share the exact unordered-pair phylogenetic weight scale `nu_a * nu_b`.
+        const WSP_GOPEN_BASE: f64 = 5.60;
+        const WSP_GEXT: f64 = 0.20;
+        const WSP_CONS_W: f64 = 8.0;
+        const WSP_COV_BETA: f64 = 0.20;
+
+        let mut pos_to_col: Vec<Vec<usize>> = (0..m)
+            .map(|t| vec![usize::MAX; comp_seqs[t].len()])
+            .collect();
+        let mut col_nu = vec![0.0f64; n_cols];
+        let mut fbar = [0.0f64; 20];
+        let mut ubar = [0.0f64; 20];
+        let mut tot_w = 0.0f64;
+        let mut loo_raw = 0.0f64;
+        let mut pair_w_sum = 0.0f64;
+        let pi0 = &ctx.wsp_pi0;
+
+        for (c_idx, col) in cols.iter().enumerate() {
+            let mut cnt = [0.0f64; 20];
+            let mut n_tot = 0.0f64;
+            for &(t, pos) in col {
+                pos_to_col[t][pos] = c_idx;
+                let nu = ctx.taxon_nu[t];
+                col_nu[c_idx] += nu;
+                let sym = comp_seqs[t].sym_proj[pos] as usize;
+                if sym < 20 {
+                    cnt[sym] += nu;
+                    n_tot += nu;
+                }
+            }
+            if n_tot <= 0.0 {
+                continue;
+            }
+            let mut cnt_r = [0.0f64; 20];
+            for a in 0..20 {
+                let ca = cnt[a];
+                if ca == 0.0 {
+                    continue;
+                }
+                let row_a = &r_mat[a];
+                for b in 0..20 {
+                    cnt_r[b] += ca * row_a[b];
+                }
+            }
+            for b in 0..20 {
+                fbar[b] += cnt[b];
+                let ub = ((cnt_r[b] + 0.05) / (n_tot + 0.05)).max(1e-12).ln();
+                ubar[b] += n_tot * ub;
+            }
+            tot_w += n_tot;
+
+            if col.len() >= 2 {
+                for &(t, pos) in col {
+                    let sym = comp_seqs[t].sym_proj[pos] as usize;
+                    if sym < 20 {
+                        let nu = ctx.taxon_nu[t];
+                        let rem = n_tot - nu;
+                        if rem > 1e-9 {
+                            let val = ((cnt_r[sym] - nu * r_mat[sym][sym]) + 0.05) / (rem + 0.05);
+                            let pw = 0.5 * nu * rem;
+                            loo_raw += pw * val.max(1e-12).ln();
+                            pair_w_sum += pw;
+                        }
+                    }
+                }
+            }
+        }
+
+        let b_null = if tot_w > 0.0 {
+            let mut e_shuf = 0.0f64;
+            let mut e_pi0 = 0.0f64;
+            for a in 0..20 {
+                let fa = fbar[a] / tot_w;
+                let ua = ubar[a] / tot_w;
+                e_shuf += fa * ua;
+                e_pi0 += pi0[a] * ua;
+            }
+            e_shuf.max(e_pi0)
+        } else {
+            0.0
+        };
+        let sub_score = loo_raw - pair_w_sum * b_null;
+
+        let mut cons_score = 0.0f64;
+        let mut tax_cov_num = vec![0.0f64; m];
+        for &(a, b) in &lookup.active_keys {
+            let pa = &pos_to_col[a];
+            let pb = &pos_to_col[b];
+            let w_ab = ctx.taxon_nu[a]
+                * ctx.taxon_nu[b]
+                * (0.45 + 0.55 * lookup.pair_rel(a, b).clamp(0.0, 1.0).sqrt());
+            if w_ab <= 0.0 {
+                continue;
+            }
+            tax_cov_num[a] += w_ab / ctx.taxon_nu[a].max(1e-9);
+            tax_cov_num[b] += w_ab / ctx.taxon_nu[b].max(1e-9);
+            let mut sum_p = 0.0f64;
+            for &(ia, ib, prob) in lookup.pair_edges_lt(a, b) {
+                let pf = prob as f64;
+                if pf >= 0.04 {
+                    let ca = pa[ia as usize];
+                    if ca != usize::MAX && ca == pb[ib as usize] {
+                        let p_taper = if pf >= 0.15 { pf } else { pf * (pf / 0.15) };
+                        sum_p += p_taper;
+                    }
+                }
+            }
+            cons_score += WSP_CONS_W * w_ab * sum_p;
+        }
+
+        let mut gap_pen = 0.0f64;
+        if n_cols > 1 {
+            for t in 0..m {
+                let pt = &pos_to_col[t];
+                if pt.len() < 2 {
+                    continue;
+                }
+                let nu_t = ctx.taxon_nu[t];
+                let cov_t = (tax_cov_num[t] / (ctx.wsp_tot_nu - nu_t).max(1e-9)).clamp(0.0, 1.0);
+                let go_t = WSP_GOPEN_BASE + WSP_COV_BETA * WSP_CONS_W * cov_t;
+                let mut t_pen = 0.0f64;
+                for r in 1..pt.len() {
+                    let c_prev = pt[r - 1];
+                    let c_cur = pt[r];
+                    if c_cur > c_prev + 1 && c_prev != usize::MAX && c_cur != usize::MAX {
+                        let mut max_o = 0.0f64;
+                        let mut sum_o = 0.0f64;
+                        for c in (c_prev + 1)..c_cur {
+                            let o = col_nu[c];
+                            if o > max_o {
+                                max_o = o;
+                            }
+                            sum_o += o;
+                        }
+                        t_pen += go_t * max_o + WSP_GEXT * sum_o;
+                    }
+                }
+                gap_pen += nu_t * t_pen;
+            }
+        }
+
+        return sub_score + cons_score - gap_pen;
+    }
+
+    let allow_bio_only = false;
 
     let mut pos_to_col: Vec<Vec<usize>> = (0..m)
         .map(|t| vec![usize::MAX; comp_seqs[t].len()])
@@ -5223,13 +6769,17 @@ fn score_alignment_cohort_mdl(
                 }
             }
         }
-        if w_col <= 0.0 {
+        if w_col <= 0.0 && !allow_bio_only {
             continue;
         }
-        let s_bar = (col_pair_surplus[c_idx] / w_col).clamp(0.0, 1.0);
+        let s_bar = if w_col > 0.0 {
+            (col_pair_surplus[c_idx] / w_col).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         let mut delta_dir_conn = 0.0f64;
-        if occ >= 3 && s_bar >= 0.15 && !col_sup_edges[c_idx].is_empty() {
+        if w_col > 0.0 && occ >= 3 && s_bar >= 0.15 && !col_sup_edges[c_idx].is_empty() {
             uf_p.clear();
             uf_p.extend(0..occ);
             for &(au, bu) in &col_sup_edges[c_idx] {
@@ -5281,7 +6831,7 @@ fn score_alignment_cohort_mdl(
             .sum::<f64>()
             / (occ as f64);
 
-        let mut p_eff = if occ >= 3 && s_bar >= 0.15 && mean_bub < 0.40 && delta_dir_conn > 0.0 {
+        let mut p_eff = if w_col > 0.0 && occ >= 3 && s_bar >= 0.15 && mean_bub < 0.40 && delta_dir_conn > 0.0 {
             let n_tot: f64 = col.iter().map(|&(t, _)| ctx.taxon_nu[t]).sum();
             let excess_n = (n_tot - 2.0).max(0.0);
             let eta = excess_n / (excess_n + 2.0);
@@ -5294,11 +6844,19 @@ fn score_alignment_cohort_mdl(
             s_bar
         };
         // Credit biophysically conserved multi-taxon protein columns rescued across deep splits
-        // so topology-free refinement retains and consolidates them rather than reverting them.
+        // (including outgroup singletons joining a conserved backbone) so topology-free refinement
+        // retains and consolidates them rather than stripping rescued outgroups back out.
+        let (min_prof_occ, max_prof_p, min_n_tot, dir_floor, step_floor, slope) =
+            if ctx.sensitivity.profile_rescue_level >= 2 {
+                (3usize, 0.88f64, 1.8f64, 1.00f64, 0.16f64, 1.80f64)
+            } else {
+                (4usize, 0.72f64, 2.5f64, 1.80f64, 0.40f64, 1.35f64)
+            };
+        let mut bio_mdl_bonus = 0.0f64;
         if ctx.mode == SeqMode::Protein
             && ctx.sensitivity.profile_rescue_level > 0
-            && occ >= 4
-            && p_eff < 0.72
+            && occ >= min_prof_occ
+            && (p_eff < max_prof_p || allow_bio_only)
         {
             sub_counts.fill(0.0);
             let mut single_lp_all = 0.0f64;
@@ -5311,20 +6869,25 @@ fn score_alignment_cohort_mdl(
                     n_tot += ctx.taxon_nu[t];
                 }
             }
-            if n_tot > 2.5 {
+            if n_tot > min_n_tot {
                 let joint_lp = column_niche_mixture_ln_prob(ctx.mode, &sub_counts);
-                let excess_dir = (joint_lp - single_lp_all - 1.80).max(0.0);
+                let excess_dir = (joint_lp - single_lp_all - dir_floor).max(0.0);
                 let per_step = excess_dir / (n_tot - 1.0);
-                if per_step > 0.40 {
-                    let p_prof = mdl_gain_to_prob(1.35 * (per_step - 0.40)).min(0.72);
+                if per_step > step_floor {
+                    let p_prof = mdl_gain_to_prob(slope * (per_step - step_floor)).min(max_prof_p);
                     if p_prof > p_eff {
                         p_eff = p_prof;
                     }
                 }
+                if allow_bio_only && mean_bub < 0.50 {
+                    bio_mdl_bonus = 0.12 * (joint_lp - single_lp_all - 0.50).max(0.0);
+                }
             }
         }
-
-        score += w_col * (p_eff - ctx.sensitivity.fine_merge_horizon);
+        if w_col > 0.0 {
+            score += w_col * (p_eff - ctx.sensitivity.fine_merge_horizon);
+        }
+        score += bio_mdl_bonus;
     }
 
     // Exact O(L_a + L_b) two-pointer 5-state continuity penalty across active pairs
@@ -5716,6 +7279,7 @@ fn compute_affinity_bipartitions(m: usize, dist_mat: &[f64]) -> Vec<Vec<bool>> {
 
 /// Topology-free iterative refinement maximizing telescoping cohort objective J(A) via
 /// (1) 1-vs-(M-1) Leave-One-Out realignment and (2) Fiedler/Affinity/Tree-Split bipartition cuts.
+/// Returns `(refined_cols, refined_score)`.
 fn refine_alignment_topology_free(
     cur_cols: Vec<Vec<(usize, usize)>>,
     tree: &PhyloNode,
@@ -5724,8 +7288,12 @@ fn refine_alignment_topology_free(
     gc: &GeneticCode,
     dist_mat: &[f64],
     ctx: &CohortObjectiveCtx,
-) -> Vec<Vec<(usize, usize)>> {
-    let default_passes = if ctx.m <= 40 { 2 } else { 1 };
+) -> (Vec<Vec<(usize, usize)>>, f64) {
+    let default_passes = if ctx.m <= 40 || (ctx.m <= 64 && ctx.sensitivity.profile_rescue_level >= 2) {
+        2
+    } else {
+        1
+    };
     refine_alignment_topology_free_passes(
         cur_cols,
         tree,
@@ -5747,10 +7315,11 @@ fn refine_alignment_topology_free_passes(
     dist_mat: &[f64],
     ctx: &CohortObjectiveCtx,
     max_passes: usize,
-) -> Vec<Vec<(usize, usize)>> {
+) -> (Vec<Vec<(usize, usize)>>, f64) {
     let m = ctx.m;
     if m < 3 {
-        return cur_cols;
+        let sc = score_alignment_cohort_mdl(&cur_cols, lookup, comp_seqs, gc, ctx);
+        return (cur_cols, sc);
     }
 
     let mut cur_score = score_alignment_cohort_mdl(&cur_cols, lookup, comp_seqs, gc, ctx);
@@ -5763,6 +7332,8 @@ fn refine_alignment_topology_free_passes(
     tree_splits.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     let max_tree_splits = if m <= 30 {
         usize::MAX
+    } else if m <= 64 && ctx.sensitivity.profile_rescue_level >= 2 {
+        28
     } else if m <= 512 {
         10
     } else {
@@ -5792,7 +7363,7 @@ fn refine_alignment_topology_free_passes(
         }
     }
 
-    let mut k_loo = if m <= 24 {
+    let mut k_loo = if m <= 24 || (m <= 64 && ctx.sensitivity.profile_rescue_level >= 2) {
         m
     } else if m <= 60 {
         14
@@ -5806,10 +7377,34 @@ fn refine_alignment_topology_free_passes(
         cut_masks.truncate(6);
     }
 
+    let eval_mask = |cols_ref: &[Vec<(usize, usize)>], mask: &[bool]| -> Option<(f64, Vec<Vec<(usize, usize)>>)> {
+        let (sub_a, sub_b) = split_cols_into_subprofiles(cols_ref, mask);
+        if sub_a.cols.len().max(sub_b.cols.len()) > 60_000 {
+            return None;
+        }
+        let aligned = align_subprofiles_5state(
+            sub_a,
+            sub_b,
+            lookup,
+            comp_seqs,
+            gc,
+            dist_mat,
+            &ctx.taxon_nu,
+            m,
+            ctx.sensitivity,
+        );
+        let cand_score =
+            score_alignment_cohort_mdl(&aligned.cols, lookup, comp_seqs, gc, ctx);
+        Some((cand_score, aligned.cols))
+    };
+
     for _pass in 0..max_passes {
         let mut improved = false;
 
-        // Phase A: 1 vs (M - 1) Leave-One-Out realignment (orphans & poorly integrated taxa first)
+        // Phase A: 1 vs (M - 1) Leave-One-Out realignment
+        // Exact parallel speculative prefix scan: evaluates remaining taxa in parallel against
+        // `cur_cols`, accepts the earliest improving move in `loo_order` (bit-for-bit identical
+        // to sequential greedy LOO!), and resumes from `first_pos + 1`.
         let mut multi_cnt = vec![0usize; m];
         for col in &cur_cols {
             if col.len() >= 2 {
@@ -5825,58 +7420,66 @@ fn refine_alignment_topology_free_passes(
             })
             .collect();
         loo_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let loo_taxa: Vec<usize> = loo_order.iter().take(k_loo).map(|&(_, u)| u).collect();
 
-        let mut single_mask = vec![false; m];
-        for &(_, u) in loo_order.iter().take(k_loo) {
-            single_mask.fill(false);
-            single_mask[u] = true;
-            let (sub_u, sub_rest) = split_cols_into_subprofiles(&cur_cols, &single_mask);
-            if sub_u.cols.len().max(sub_rest.cols.len()) > 60_000 {
-                continue;
-            }
-            let aligned = align_subprofiles_5state(
-                sub_u,
-                sub_rest,
-                lookup,
-                comp_seqs,
-                gc,
-                dist_mat,
-                &ctx.taxon_nu,
-                m,
-                ctx.sensitivity,
-            );
-            let cand_score =
-                score_alignment_cohort_mdl(&aligned.cols, lookup, comp_seqs, gc, ctx);
-            if cand_score > cur_score + 1e-6 {
-                cur_cols = aligned.cols;
-                cur_score = cand_score;
+        let spec_chunk = rayon::current_num_threads().clamp(4, 12);
+        let mut start = 0usize;
+        while start < loo_taxa.len() {
+            let end = (start + spec_chunk).min(loo_taxa.len());
+            let first_win = loo_taxa[start..end]
+                .par_iter()
+                .enumerate()
+                .filter_map(|(rel_idx, &u)| {
+                    let mut single_mask = vec![false; m];
+                    single_mask[u] = true;
+                    let (sc, cols) = eval_mask(&cur_cols, &single_mask)?;
+                    if sc > cur_score + 1e-6 {
+                        Some((rel_idx, sc, cols))
+                    } else {
+                        None
+                    }
+                })
+                .reduce_with(|a, b| if a.0 <= b.0 { a } else { b });
+            if let Some((rel_idx, best_sc, best_cols)) = first_win {
+                cur_cols = best_cols;
+                cur_score = best_sc;
                 improved = true;
+                start += rel_idx + 1;
+            } else {
+                start = end;
             }
         }
 
         // Phase B: Non-tree Fiedler/Affinity + balanced internal tree split cuts
-        for mask in &cut_masks {
-            let (sub_a, sub_b) = split_cols_into_subprofiles(&cur_cols, mask);
-            if sub_a.cols.len().max(sub_b.cols.len()) > 60_000 {
-                continue;
-            }
-            let aligned = align_subprofiles_5state(
-                sub_a,
-                sub_b,
-                lookup,
-                comp_seqs,
-                gc,
-                dist_mat,
-                &ctx.taxon_nu,
-                m,
-                ctx.sensitivity,
-            );
-            let cand_score =
-                score_alignment_cohort_mdl(&aligned.cols, lookup, comp_seqs, gc, ctx);
-            if cand_score > cur_score + 1e-6 {
-                cur_cols = aligned.cols;
-                cur_score = cand_score;
+        // Chunked parallel speculative prefix scan (bit-for-bit identical to sequential).
+        // On Pass 2+ for WSP DP, cap Phase B to the top 12 balanced splits for speed.
+        let b_lim = if _pass > 0 && ctx.sensitivity.profile_rescue_level >= 2 {
+            cut_masks.len().min(16)
+        } else {
+            cut_masks.len()
+        };
+        let mut b_start = 0usize;
+        while b_start < b_lim {
+            let b_end = (b_start + spec_chunk).min(b_lim);
+            let first_win = cut_masks[b_start..b_end]
+                .par_iter()
+                .enumerate()
+                .filter_map(|(rel_idx, mask)| {
+                    let (sc, cols) = eval_mask(&cur_cols, mask)?;
+                    if sc > cur_score + 1e-6 {
+                        Some((rel_idx, sc, cols))
+                    } else {
+                        None
+                    }
+                })
+                .reduce_with(|a, b| if a.0 <= b.0 { a } else { b });
+            if let Some((rel_idx, best_sc, best_cols)) = first_win {
+                cur_cols = best_cols;
+                cur_score = best_sc;
                 improved = true;
+                b_start += rel_idx + 1;
+            } else {
+                b_start = b_end;
             }
         }
 
@@ -5885,7 +7488,7 @@ fn refine_alignment_topology_free_passes(
         }
     }
 
-    cur_cols
+    (cur_cols, cur_score)
 }
 
 /// BioNJ (Gascuel 1997) variance-weighted Neighbor-Joining tree construction with
@@ -5934,6 +7537,7 @@ fn reestimate_core_bionj_tree(
     taxon_nu: &[f64],
     m: usize,
     keep_core_dist: bool,
+    max_bub: f64,
 ) -> (PhyloNode, Option<Vec<f64>>) {
     let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
     let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
@@ -5953,7 +7557,7 @@ fn reestimate_core_bionj_tree(
                 .iter()
                 .map(|&(t, pos)| lookup.bubble_x_by_seq[t][pos])
                 .sum();
-            if bub_sum / (col.len() as f64) >= 0.35 {
+            if bub_sum / (col.len() as f64) >= max_bub {
                 continue;
             }
             let syms: Vec<(usize, usize)> = col
@@ -7066,6 +8670,10 @@ pub fn analyze_unaligned_cohort_with_options(
         .map(|r| EncodedSeq::from_raw(r, mode, &gc))
         .collect();
     let n = seqs.len();
+    #[cfg(not(target_arch = "wasm32"))]
+    let prof_on = std::env::var_os("SQUINT_PROFILE").is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    let t_start_all = std::time::Instant::now();
 
     // 1. Pre-audit reading frames on coding cohorts against closest clean sisters + stealth check!
     let (cohort_frameshifts, cohort_fs_pen) = audit_cohort_frameshifts(&mut seqs, &gc);
@@ -7213,6 +8821,8 @@ pub fn analyze_unaligned_cohort_with_options(
     let mst_ptr_cost = edge_ptr_cost;
     const DENSE_PAIR_MAX_N: usize = 20;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let t_p1 = std::time::Instant::now();
     let mut cand_edges: Vec<(f64, usize, usize)> = Vec::new();
     if n_skel <= 1 {
         // Single skeleton medoid covers the entire cohort via colinear followers!
@@ -7314,6 +8924,10 @@ pub fn analyze_unaligned_cohort_with_options(
         comp_groups.entry(r).or_default().push(a);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let pass1_ms = t_p1.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let t_resc_comp = std::time::Instant::now();
     // Pass 2: Profile-guided cross-component rescue over global medoids
     if comp_groups.len() >= 2 && n_skel >= 3 {
         let mut g_parent: Vec<usize> = (0..n).collect();
@@ -7352,6 +8966,11 @@ pub fn analyze_unaligned_cohort_with_options(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let rescue_comp_ms = t_resc_comp.elapsed().as_secs_f64() * 1000.0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut tot_post_ms, mut tot_cons_ms, mut tot_prog_ms, mut tot_ref_ms, tot_proj_ms) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
     // Exact Stirling 3-way partition header calibration for genuinely isolated `m_full == 2` components:
     let s_iso: usize = comp_groups
         .values()
@@ -7477,6 +9096,8 @@ pub fn analyze_unaligned_cohort_with_options(
             };
             (cols, PhyloNode::Leaf(0), empty_lookup)
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            let t_post = std::time::Instant::now();
             // If n_skel > DENSE_PAIR_MAX_N but m_skel <= DENSE_PAIR_MAX_N, ensure full pairwise posteriors
             if n_skel > DENSE_PAIR_MAX_N && m_skel <= DENSE_PAIR_MAX_N {
                 let mut comp_pairs = Vec::with_capacity(m_skel * (m_skel - 1) / 2);
@@ -7678,8 +9299,23 @@ pub fn analyze_unaligned_cohort_with_options(
             }
             let (init_tree_nodes, init_root_id, _) =
                 init_tree.flatten_and_label(&skel_comp_names);
-            let lookup =
-                build_consistent_lookup(&skel_global_indices, &pair_map, &local_dist, &seq_lens);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                tot_post_ms += t_post.elapsed().as_secs_f64() * 1000.0;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let t_cons = std::time::Instant::now();
+            let lookup = build_consistent_lookup(
+                &skel_global_indices,
+                &pair_map,
+                &local_dist,
+                &seq_lens,
+                sensitivity,
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                tot_cons_ms += t_cons.elapsed().as_secs_f64() * 1000.0;
+            }
             let comp_set: HashSet<usize> = skel_global_indices.iter().copied().collect();
             for (&pk, res) in pair_map.iter_mut() {
                 let ga = (pk >> 32) as usize;
@@ -7703,6 +9339,8 @@ pub fn analyze_unaligned_cohort_with_options(
             }
             let taxon_nu = compute_taxon_nu(&local_dist, m_skel);
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let t_prog = std::time::Instant::now();
             let bionj_prof = assemble_profile_on_tree(
                 init_root_id,
                 &init_tree_nodes,
@@ -7726,20 +9364,26 @@ pub fn analyze_unaligned_cohort_with_options(
                     sensitivity,
                 );
                 let mut best_cols = bionj_prof.cols;
-                if m_skel <= 36 {
-                    let bionj_score = score_alignment_cohort_mdl(
+                let mut ref_tree = init_tree;
+                let mut ref_dist = local_dist;
+                let mut init_prog_score = if m_skel <= 36 || sensitivity.profile_rescue_level >= 2 {
+                    score_alignment_cohort_mdl(
                         &best_cols,
                         &lookup,
                         &skel_comp_seqs,
                         &gc,
                         &obj_ctx,
-                    );
+                    )
+                } else {
+                    f64::NEG_INFINITY
+                };
+                if m_skel <= 36 {
                     let mpo_cols = assemble_profile_mpo(
                         m_skel,
                         &lookup,
                         &skel_comp_seqs,
                         &gc,
-                        &local_dist,
+                        &ref_dist,
                         &taxon_nu,
                         sensitivity,
                     );
@@ -7750,73 +9394,152 @@ pub fn analyze_unaligned_cohort_with_options(
                         &gc,
                         &obj_ctx,
                     );
-                    if mpo_score > bionj_score + 1e-6 {
+                    if mpo_score > init_prog_score + 1e-6 {
                         best_cols = mpo_cols;
+                        init_prog_score = mpo_score;
                     }
                 }
-                let mut refined_cols = refine_alignment_topology_free(
+                // For profile_rescue_level >= 2 (WSP DP), run --retree 2 BEFORE refinement
+                // so the improved core guide tree receives the full refinement budget once
+                // instead of refining two separate alignments.
+                if sensitivity.profile_rescue_level >= 2 && m_skel <= 48 {
+                    let (retree, retree_dist_opt) = reestimate_core_bionj_tree(
+                        &best_cols,
+                        &lookup,
+                        &skel_comp_seqs,
+                        &gc,
+                        ref_dist.clone(),
+                        local_var.clone(),
+                        &taxon_nu,
+                        m_skel,
+                        true,
+                        0.85,
+                    );
+                    if let Some(retree_dist) = retree_dist_opt {
+                        let max_d_diff = retree_dist
+                            .iter()
+                            .zip(ref_dist.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f64, f64::max);
+                        if max_d_diff > 1e-3 {
+                            let (rt_nodes, rt_root, _) = retree.flatten_and_label(&skel_comp_names);
+                            let rt_prof = assemble_profile_on_tree(
+                                rt_root,
+                                &rt_nodes,
+                                &lookup,
+                                &skel_comp_seqs,
+                                &gc,
+                                &retree_dist,
+                                &taxon_nu,
+                                m_skel,
+                                sensitivity,
+                            );
+                            let rt_score = score_alignment_cohort_mdl(
+                                &rt_prof.cols,
+                                &lookup,
+                                &skel_comp_seqs,
+                                &gc,
+                                &obj_ctx,
+                            );
+                            if rt_score > init_prog_score + 1e-6 {
+                                best_cols = rt_prof.cols;
+                                ref_tree = retree;
+                                ref_dist = retree_dist;
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    tot_prog_ms += t_prog.elapsed().as_secs_f64() * 1000.0;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                let t_ref = std::time::Instant::now();
+                let (mut refined_cols, ref_score) = refine_alignment_topology_free(
                     best_cols,
-                    &init_tree,
+                    &ref_tree,
                     &lookup,
                     &skel_comp_seqs,
                     &gc,
-                    &local_dist,
+                    &ref_dist,
                     &obj_ctx,
                 );
+                let stage_dist_fallback = ref_dist.clone();
                 let (core_tree, core_dist_opt) = reestimate_core_bionj_tree(
                     &refined_cols,
                     &lookup,
                     &skel_comp_seqs,
                     &gc,
-                    local_dist,
+                    ref_dist,
                     local_var,
                     &taxon_nu,
                     m_skel,
-                    m_skel <= 48,
+                    m_skel <= 48 && sensitivity.profile_rescue_level < 2,
+                    if sensitivity.profile_rescue_level >= 2 { 0.85 } else { 0.35 },
                 );
-                if let Some(core_dist) = core_dist_opt {
-                    let (core_tree_nodes, core_root_id, _) =
-                        core_tree.flatten_and_label(&skel_comp_names);
-                    let core_prof = assemble_profile_on_tree(
-                        core_root_id,
-                        &core_tree_nodes,
-                        &lookup,
-                        &skel_comp_seqs,
-                        &gc,
-                        &core_dist,
-                        &taxon_nu,
-                        m_skel,
-                        sensitivity,
-                    );
-                    let ref_score = score_alignment_cohort_mdl(
-                        &refined_cols,
-                        &lookup,
-                        &skel_comp_seqs,
-                        &gc,
-                        &obj_ctx,
-                    );
-                    let core_score = score_alignment_cohort_mdl(
-                        &core_prof.cols,
-                        &lookup,
-                        &skel_comp_seqs,
-                        &gc,
-                        &obj_ctx,
-                    );
-                    if core_score > ref_score + 1e-6 {
-                        refined_cols = refine_alignment_topology_free_passes(
-                            core_prof.cols,
-                            &core_tree,
+                if let Some(ref core_dist) = core_dist_opt {
+                    let max_d_diff = core_dist
+                        .iter()
+                        .zip(stage_dist_fallback.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f64, f64::max);
+                    if max_d_diff > 1e-3 {
+                        let (core_tree_nodes, core_root_id, _) =
+                            core_tree.flatten_and_label(&skel_comp_names);
+                        let core_prof = assemble_profile_on_tree(
+                            core_root_id,
+                            &core_tree_nodes,
                             &lookup,
                             &skel_comp_seqs,
                             &gc,
-                            &core_dist,
-                            &obj_ctx,
-                            1,
+                            core_dist,
+                            &taxon_nu,
+                            m_skel,
+                            sensitivity,
                         );
+                        let core_score = score_alignment_cohort_mdl(
+                            &core_prof.cols,
+                            &lookup,
+                            &skel_comp_seqs,
+                            &gc,
+                            &obj_ctx,
+                        );
+                        if core_score > ref_score + 1e-6 {
+                            let (c_cols, _) = refine_alignment_topology_free_passes(
+                                core_prof.cols,
+                                &core_tree,
+                                &lookup,
+                                &skel_comp_seqs,
+                                &gc,
+                                core_dist,
+                                &obj_ctx,
+                                1,
+                            );
+                            refined_cols = c_cols;
+                        }
                     }
+                }
+                let stage_dist = core_dist_opt.as_deref().unwrap_or(&stage_dist_fallback);
+                refined_cols = pack_adjacent_disjoint_cols(
+                    refined_cols,
+                    &lookup,
+                    &skel_comp_seqs,
+                    &gc,
+                    stage_dist,
+                    &taxon_nu,
+                    m_skel,
+                    sensitivity,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    tot_ref_ms += t_ref.elapsed().as_secs_f64() * 1000.0;
                 }
                 (refined_cols, core_tree)
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    tot_prog_ms += t_prog.elapsed().as_secs_f64() * 1000.0;
+                }
                 drop(local_var);
                 drop(local_dist);
                 (bionj_prof.cols, init_tree)
@@ -8125,6 +9848,31 @@ pub fn analyze_unaligned_cohort_with_options(
     }
 
     let net_cohort_gain_nats = raw_null_cohort_nats - provenance_cohort_nats;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if prof_on {
+        let total_ms = t_start_all.elapsed().as_secs_f64() * 1000.0;
+        let other_ms = (total_ms
+            - pass1_ms
+            - rescue_comp_ms
+            - tot_post_ms
+            - tot_cons_ms
+            - tot_prog_ms
+            - tot_ref_ms
+            - tot_proj_ms)
+            .max(0.0);
+        eprintln!(
+            "[squint-profile] N={n} skel={n_skel} total={total_ms:.1}ms | pass1={pass1_ms:.1}ms ({:.1}%) comp_resc={rescue_comp_ms:.1}ms ({:.1}%) post={tot_post_ms:.1}ms ({:.1}%) cons={tot_cons_ms:.1}ms ({:.1}%) prog={tot_prog_ms:.1}ms ({:.1}%) ref={tot_ref_ms:.1}ms ({:.1}%) other={other_ms:.1}ms ({:.1}%)",
+            100.0 * pass1_ms / total_ms.max(1e-6),
+            100.0 * rescue_comp_ms / total_ms.max(1e-6),
+            100.0 * tot_post_ms / total_ms.max(1e-6),
+            100.0 * tot_cons_ms / total_ms.max(1e-6),
+            100.0 * tot_prog_ms / total_ms.max(1e-6),
+            100.0 * tot_ref_ms / total_ms.max(1e-6),
+            100.0 * other_ms / total_ms.max(1e-6),
+        );
+    }
+    let _ = tot_proj_ms;
 
     CohortHomologyLedger {
         mode,
